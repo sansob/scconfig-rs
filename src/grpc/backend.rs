@@ -242,8 +242,14 @@ impl GrpcBackend {
             request.profiles(),
             request.label_ref().or(default_label),
         )?;
-        // The path the HTTP transport would request: empty segments dropped.
-        let path = request.path_segments().join("/");
+        // The path the HTTP transport requests: the url crate drops empty, `.` and `..`
+        // segments when it builds the request path, so the contract gets the same.
+        let path = request
+            .path_segments()
+            .into_iter()
+            .filter(|segment| segment != "." && segment != "..")
+            .collect::<Vec<_>>()
+            .join("/");
         if path.is_empty() {
             return Err(Error::EmptyResourcePath);
         }

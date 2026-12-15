@@ -1305,6 +1305,19 @@ async fn file_paths_reach_the_contract_as_http_would_send_them() {
     let doubled = ResourceRequest::new("orders", ["qa"], "img//badge.png").unwrap();
     client.fetch_resource(&doubled).await.unwrap();
     assert_eq!(fake.last().read().file, "img/badge.png");
+
+    // Dot segments are dropped, not resolved, as the HTTP request path drops them.
+    let dotted = ResourceRequest::new("orders", ["qa"], "./img/../badge.png").unwrap();
+    client.fetch_resource(&dotted).await.unwrap();
+    assert_eq!(fake.last().read().file, "img/badge.png");
+    let climbing = ResourceRequest::new("orders", ["qa"], "../pool.conf").unwrap();
+    client.fetch_resource(&climbing).await.unwrap();
+    assert_eq!(fake.last().read().file, "pool.conf");
+    let only_dots = ResourceRequest::new("orders", ["qa"], "./..").unwrap();
+    assert!(matches!(
+        client.fetch_resource(&only_dots).await.unwrap_err(),
+        Error::EmptyResourcePath
+    ));
 }
 
 #[tokio::test]

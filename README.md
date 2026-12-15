@@ -155,7 +155,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 `fetch_resource` downloads one file from the config repository, and `text()` decodes it
 as UTF-8. Here the client calls `GET /inventory-service/dev/main/server.conf`; without a
 label or default label it would call
-`GET /inventory-service/dev/server.conf?useDefaultLabel=true`.
+`GET /inventory-service/dev/server.conf?useDefaultLabel=true`. Spring serves that
+unlabelled route only for files directly in a search location, so set a label to fetch a
+file from a subdirectory.
 
 ```rust,no_run
 use scconfig_rs::{ResourceRequest, SpringConfigClient};

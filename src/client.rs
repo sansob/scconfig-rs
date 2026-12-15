@@ -482,7 +482,9 @@ impl SpringConfigClient {
     ///
     /// Over HTTP this is `GET /{application}/{profile}/{label}/{path}`, or
     /// `GET /{application}/{profile}/{path}?useDefaultLabel=true` when neither the request
-    /// nor the builder sets a label. It sends `Accept: application/octet-stream`, so Spring
+    /// nor the builder sets a label. Spring serves that unlabelled route only for files
+    /// directly in a search location; a file in a subdirectory answers 404 there, so set a
+    /// label for those. It sends `Accept: application/octet-stream`, so Spring
     /// returns the file as stored, without resolving placeholders, and binary files arrive
     /// intact. Over gRPC it is the contract's `fetch_file`, which asks for the file the
     /// same way, without placeholder resolution.

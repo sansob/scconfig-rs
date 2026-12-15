@@ -383,8 +383,9 @@ impl FileCall<'_> {
         self.request
     }
 
-    /// Returns the file path as the HTTP transport would request it: `/` separators, no
-    /// leading or trailing slash, and no empty segments. Never empty.
+    /// Returns the file path as the HTTP transport requests it: `/` separators, no leading
+    /// or trailing slash, and no empty, `.` or `..` segments (they are dropped, not
+    /// resolved). Never empty.
     pub fn path(&self) -> &str {
         &self.path
     }

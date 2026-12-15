@@ -1,3 +1,10 @@
+//! Fetches the `inventory-service` environment (profile `dev`, label `main`) from a
+//! Spring Cloud Config Server on `localhost:8888` and deserializes it into `AppConfig`.
+//! The environment must define `server.port` and `features.enabled`.
+//!
+//! ```text
+//! cargo run --example load_typed_config
+//! ```
 use scconfig_rs::{EnvironmentRequest, SpringConfigClient};
 use serde::Deserialize;
 

@@ -1,5 +1,6 @@
 //! gRPC transport for config servers that implement `configserver.v1.ConfigService`
-//! (cargo feature `grpc`). The contract ships with the crate in `proto/`.
+//! (cargo feature `grpc`). The contract ships with the crate in `proto/`, and the Rust
+//! code generated from it is checked in under `generated/`, so builds need no `protoc`.
 
 mod connector;
 
@@ -33,8 +34,10 @@ use pb::config_service_client::ConfigServiceClient;
 
 /// Deadline for each call when the builder sets no timeout.
 const DEFAULT_DEADLINE: Duration = Duration::from_secs(30);
-/// Large environments can exceed tonic's 4 MiB default.
+/// Largest response accepted. Large environments can exceed tonic's 4 MiB default.
 const MAX_DECODING_MESSAGE_SIZE: usize = 64 * 1024 * 1024;
+/// How the type URL of a packed `configserver.v1.ErrorDetail` ends. Only the suffix is
+/// compared, so any type URL prefix is accepted.
 const ERROR_DETAIL_TYPE_SUFFIX: &str = "/configserver.v1.ErrorDetail";
 
 /// Settings the client builder hands to the gRPC backend.
@@ -51,10 +54,13 @@ pub(crate) struct GrpcSettings<'a> {
 /// A `configserver.v1.ConfigService` client.
 #[derive(Debug, Clone)]
 pub(crate) struct GrpcBackend {
+    /// The endpoint as `scheme://host[:port]`, without the port when it is the scheme's
+    /// default. Shown in errors and call descriptions.
     target: String,
     endpoint: Endpoint,
     use_tls: bool,
     tls: TlsSettings,
+    /// Headers and credentials sent with every call.
     metadata: MetadataMap,
     deadline: Duration,
     /// Created on first use: a tonic channel needs a running Tokio runtime, and
@@ -63,6 +69,11 @@ pub(crate) struct GrpcBackend {
 }
 
 impl GrpcBackend {
+    /// Checks that the base URL can serve as a gRPC endpoint and prepares the call
+    /// settings. Nothing connects until the first call.
+    ///
+    /// Returns `Error::InvalidGrpcEndpoint` for a URL that cannot be used and
+    /// `Error::InvalidHeaderValue` for a user agent or credentials that cannot be sent.
     pub(crate) fn new(settings: GrpcSettings<'_>) -> Result<Self> {
         let base_url = settings.base_url;
         let invalid = |reason| Error::InvalidGrpcEndpoint {
@@ -97,8 +108,10 @@ impl GrpcBackend {
         let origin: Uri = target
             .parse()
             .map_err(|_| invalid("the host cannot be used in a URI"))?;
-        // tonic only ever sees plain HTTP; the connector adds TLS. See `connector`.
         let deadline = settings.timeout.unwrap_or(DEFAULT_DEADLINE);
+        // tonic always connects to `http://host:port`; the connector adds TLS when
+        // `use_tls` is set (see `connector`). `origin` puts the real scheme and host back
+        // into each request.
         let mut endpoint = Endpoint::from_shared(format!("http://{host}:{port}"))
             .map_err(|_| invalid("the host cannot be used in a URI"))?
             .origin(origin)
@@ -135,7 +148,7 @@ impl GrpcBackend {
         })
     }
 
-    /// `GetEnvironment`, mapped to Spring's `Environment` payload.
+    /// Calls `GetEnvironment` and maps the reply to Spring's `Environment` payload.
     pub(crate) async fn environment(
         &self,
         request: &EnvironmentRequest,
@@ -174,7 +187,7 @@ impl GrpcBackend {
         })
     }
 
-    /// `GetRenderedEnvironment` as YAML or Java properties text.
+    /// Calls `GetRenderedEnvironment` and returns the YAML or Java properties text.
     pub(crate) async fn rendered_environment(
         &self,
         request: &EnvironmentRequest,
@@ -193,7 +206,8 @@ impl GrpcBackend {
                 request.label_ref().or(default_label),
             )),
             format: render_format as i32,
-            // Same default as Spring's HTTP endpoints: resolve unless told not to.
+            // Spring's YAML and properties endpoints resolve unless told not to. A proto3
+            // bool has no "unset", so when the request makes no choice, true is sent.
             resolve_placeholders: request.resolve_placeholders_choice().unwrap_or(true),
         };
 
@@ -208,7 +222,8 @@ impl GrpcBackend {
         Ok(response.content)
     }
 
-    /// `GetFile`, returning the raw bytes like the HTTP resource endpoint.
+    /// Calls `GetFile` and returns the file's raw bytes, as the HTTP resource endpoint
+    /// does.
     pub(crate) async fn file(
         &self,
         request: &ResourceRequest,
@@ -219,6 +234,8 @@ impl GrpcBackend {
         let message = pb::GetFileRequest {
             selector: Some(selector(request.application(), request.profiles(), label)),
             path: request.path().to_string(),
+            // Files come back as stored, like the HTTP client's
+            // application/octet-stream download.
             resolve_placeholders: false,
         };
 
@@ -244,7 +261,11 @@ impl GrpcBackend {
         ))
     }
 
-    /// A readable name for a call, used where the HTTP client would show a URL.
+    /// Describes a call as
+    /// `{endpoint}/configserver.v1.ConfigService/{method} {application}/{profiles}[/{label}][/{path}]`.
+    ///
+    /// It stands in for the request URL: it becomes `ConfigResource::url` and the `url` in
+    /// parse errors.
     pub(crate) fn describe(
         &self,
         method: &str,
@@ -269,6 +290,8 @@ impl GrpcBackend {
         description
     }
 
+    /// Returns a client on the shared channel. The channel is created on first use and
+    /// connects when the first request is sent.
     async fn client(&self) -> ConfigServiceClient<Channel> {
         let channel = self
             .channel
@@ -281,6 +304,7 @@ impl GrpcBackend {
         ConfigServiceClient::new(channel).max_decoding_message_size(MAX_DECODING_MESSAGE_SIZE)
     }
 
+    /// Wraps a message with the metadata and deadline that every call carries.
     fn request<T>(&self, message: T) -> Request<T> {
         let mut request = Request::new(message);
         *request.metadata_mut() = self.metadata.clone();
@@ -289,6 +313,7 @@ impl GrpcBackend {
         request
     }
 
+    /// Turns the status of a failed call into `Error::GrpcStatus`.
     fn status_error(&self, method: &'static str, status: Status) -> Error {
         Error::GrpcStatus {
             endpoint: self.target.clone(),
@@ -299,8 +324,9 @@ impl GrpcBackend {
     }
 }
 
-/// Builds the selector. Like Spring, a comma-separated application or profile is a
-/// list and `(_)` stands for `/`.
+/// Builds the selector. As in Spring's HTTP paths, a comma-separated application or
+/// profile becomes separate entries. Each entry and the label are trimmed, blank entries
+/// are dropped, and `(_)` becomes `/` in the entries and the label.
 fn selector(
     application: &str,
     profiles: &[String],
@@ -334,17 +360,20 @@ fn property_source(source: pb::PropertySource) -> PropertySource {
     }
 }
 
+/// Converts a typed value to JSON. A value the server did not set becomes `null`.
 fn property_value(value: Option<pb::property::Value>) -> Value {
     use pb::property::Value as Typed;
 
     match value {
         Some(Typed::StringValue(text)) => Value::String(text),
         Some(Typed::IntValue(number)) => Value::from(number),
+        // JSON numbers cannot be NaN or infinite; those become "NaN", "inf" or "-inf".
         Some(Typed::DoubleValue(number)) => Number::from_f64(number)
             .map(Value::Number)
             .unwrap_or_else(|| Value::String(number.to_string())),
         Some(Typed::BoolValue(flag)) => Value::Bool(flag),
-        // Beyond u64 the digits stay a string rather than lose precision.
+        // Values that do not fit in u64, negative ones included, stay a string rather
+        // than lose precision.
         Some(Typed::BigIntegerValue(digits)) => digits
             .parse::<u64>()
             .map(Value::from)
@@ -377,7 +406,8 @@ struct Any {
     value: Vec<u8>,
 }
 
-/// The machine-readable reason a server put in the status details, if any.
+/// Returns the `code` of the `configserver.v1.ErrorDetail` in the status details, if the
+/// server sent a non-empty one.
 fn error_code(status: &Status) -> Option<String> {
     if status.details().is_empty() {
         return None;

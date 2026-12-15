@@ -1,3 +1,10 @@
+//! Downloads `nginx.conf` for `inventory-service` (profile `dev`, label `main`) from a
+//! Spring Cloud Config Server on `localhost:8888` and prints it. A binary file is
+//! reported by its size, and a JSON, YAML, TOML or properties file by its parsed format.
+//!
+//! ```text
+//! cargo run --example fetch_resource
+//! ```
 use scconfig_rs::{ConfigDocument, ResourceRequest, SpringConfigClient};
 
 #[tokio::main]

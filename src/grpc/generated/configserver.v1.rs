@@ -2,13 +2,14 @@
 /// EnvironmentSelector names what to resolve. Shared by every RPC.
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct EnvironmentSelector {
-    /// Application names, lowest precedence first. At least one.
+    /// Application names, one per entry, lowest precedence first. At least one.
     #[prost(string, repeated, tag = "1")]
     pub applications: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
-    /// Profiles, lowest precedence first. At least one.
+    /// Profiles, one per entry, lowest precedence first. At least one.
     #[prost(string, repeated, tag = "2")]
     pub profiles: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
-    /// Branch, tag or commit. Empty means the server's default label.
+    /// Branch, tag or commit, with '/' written as is (Spring's HTTP paths use "(\_)").
+    /// Empty means the server's default label.
     #[prost(string, tag = "3")]
     pub label: ::prost::alloc::string::String,
 }
@@ -19,8 +20,8 @@ pub struct GetEnvironmentRequest {
     /// Resolve ${...} placeholders inside string values before returning them.
     #[prost(bool, tag = "2")]
     pub resolve_placeholders: bool,
-    /// Version the caller already holds. When it equals the resolved version the
-    /// response carries not_modified = true and no property sources.
+    /// Version the caller already holds, or empty. When it is set and equals the
+    /// resolved version, the response has not_modified = true and no property sources.
     #[prost(string, tag = "3")]
     pub known_version: ::prost::alloc::string::String,
 }
@@ -30,6 +31,7 @@ pub struct GetEnvironmentResponse {
     #[prost(message, optional, tag = "1")]
     pub selector: ::core::option::Option<EnvironmentSelector>,
     /// Backend version (for example a commit) the property sources were read from.
+    /// Empty when the backend has none.
     #[prost(string, tag = "2")]
     pub version: ::prost::alloc::string::String,
     /// Backend state marker, as in the Spring Environment payload.
@@ -38,12 +40,15 @@ pub struct GetEnvironmentResponse {
     /// Highest precedence first. Empty when nothing matched.
     #[prost(message, repeated, tag = "4")]
     pub property_sources: ::prost::alloc::vec::Vec<PropertySource>,
+    /// True when the request's known_version matched the resolved version.
+    /// property_sources is then empty.
     #[prost(bool, tag = "5")]
     pub not_modified: bool,
 }
 /// PropertySource is one file, or one document of a multi-document YAML file.
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct PropertySource {
+    /// Name of the source, as in propertySources\[\].name of Spring's JSON.
     #[prost(string, tag = "1")]
     pub name: ::prost::alloc::string::String,
     /// Path of the file inside the configuration repository.
@@ -60,11 +65,13 @@ pub struct Property {
     /// Where the value was written in its file, when known.
     #[prost(message, optional, tag = "7")]
     pub origin: ::core::option::Option<Origin>,
+    /// The typed value. When none is set, scconfig-rs reads the value as null.
     #[prost(oneof = "property::Value", tags = "2, 3, 4, 5, 6")]
     pub value: ::core::option::Option<property::Value>,
 }
 /// Nested message and enum types in `Property`.
 pub mod property {
+    /// The typed value. When none is set, scconfig-rs reads the value as null.
     #[derive(Clone, PartialEq, ::prost::Oneof)]
     pub enum Value {
         #[prost(string, tag = "2")]
@@ -94,7 +101,10 @@ pub struct GetRenderedEnvironmentRequest {
     pub selector: ::core::option::Option<EnvironmentSelector>,
     #[prost(enumeration = "RenderFormat", tag = "2")]
     pub format: i32,
-    /// Spring resolves placeholders in rendered documents by default; false keeps ${...}.
+    /// True resolves ${...} placeholders; false leaves them as written. Spring's HTTP
+    /// endpoint resolves when the parameter is missing, but a proto3 bool cannot be
+    /// missing (unset reads as false), so a client that wants Spring's default must
+    /// send true. scconfig-rs sends true unless the request says otherwise.
     #[prost(bool, tag = "3")]
     pub resolve_placeholders: bool,
 }
@@ -114,10 +124,12 @@ pub struct GetRenderedEnvironmentResponse {
 pub struct GetFileRequest {
     #[prost(message, optional, tag = "1")]
     pub selector: ::core::option::Option<EnvironmentSelector>,
-    /// Path relative to the server's search locations, e.g. "templates/receipt.html".
+    /// Path relative to the server's search locations, with '/' separators, e.g.
+    /// "templates/receipt.html".
     #[prost(string, tag = "2")]
     pub path: ::prost::alloc::string::String,
     /// Resolve ${...} in a text file against the selector's environment.
+    /// scconfig-rs always sends false and expects the file as stored.
     #[prost(bool, tag = "3")]
     pub resolve_placeholders: bool,
 }
@@ -130,19 +142,30 @@ pub struct GetFileResponse {
     pub path: ::prost::alloc::string::String,
     #[prost(bytes = "vec", tag = "3")]
     pub content: ::prost::alloc::vec::Vec<u8>,
+    /// MIME type of the file, or empty if unknown. scconfig-rs reports it as the
+    /// resource's content type and uses it to pick a parser when the file extension
+    /// does not name a format.
     #[prost(string, tag = "4")]
     pub content_type: ::prost::alloc::string::String,
 }
-/// ErrorDetail travels in the google.rpc.Status details of a failed call
-/// (grpc-status-details-bin), next to the gRPC status code. `code` is a stable,
-/// machine-readable reason such as "CFG-LABEL-NOT-FOUND".
+/// ErrorDetail explains a failed call. The server packs it into a
+/// google.protobuf.Any in the details of the google.rpc.Status it sends as
+/// grpc-status-details-bin, next to the gRPC status code. scconfig-rs finds it by a
+/// type URL ending in "/configserver.v1.ErrorDetail", normally
+/// "type.googleapis.com/configserver.v1.ErrorDetail".
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct ErrorDetail {
+    /// Stable, machine-readable reason, such as "CFG-LABEL-NOT-FOUND". The server
+    /// chooses the codes; this contract does not define a list.
     #[prost(string, tag = "1")]
     pub code: ::prost::alloc::string::String,
+    /// Human-readable explanation. scconfig-rs reads only `code`, so put the text a
+    /// user should see in the gRPC status message as well.
     #[prost(string, tag = "2")]
     pub detail: ::prost::alloc::string::String,
 }
+/// RenderFormat picks the document GetRenderedEnvironment returns, like the
+/// extension (.yml or .yaml, .properties, .json) in Spring's HTTP path.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
 #[repr(i32)]
 pub enum RenderFormat {
@@ -289,8 +312,9 @@ pub mod config_service_client {
                 );
             self.inner.unary(req, path, codec).await
         }
-        /// The same environment merged into one document.
-        /// Equivalent of GET \[/{label}\]/{application}-{profile}.{yml|properties|json}.
+        /// The same environment merged into one document. When several sources set the
+        /// same key, the one with higher precedence wins.
+        /// Equivalent of GET \[/{label}\]/{application}-{profile}.{yml|yaml|properties|json}.
         pub async fn get_rendered_environment(
             &mut self,
             request: impl tonic::IntoRequest<super::GetRenderedEnvironmentRequest>,
@@ -321,7 +345,8 @@ pub mod config_service_client {
             self.inner.unary(req, path, codec).await
         }
         /// One plain file from the configuration repository.
-        /// Equivalent of GET /{application}/{profile}/{label}/{path}.
+        /// Equivalent of GET /{application}/{profile}/{label}/{path}, or of
+        /// GET /{application}/{profile}/{path}?useDefaultLabel=true when the label is empty.
         pub async fn get_file(
             &mut self,
             request: impl tonic::IntoRequest<super::GetFileRequest>,

@@ -39,6 +39,8 @@ impl Auth {
 }
 
 /// The protocol a [`SpringConfigClient`] uses to reach the config server.
+///
+/// Set it with [`SpringConfigClientBuilder::transport`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum Transport {
@@ -58,7 +60,7 @@ enum Backend {
     Grpc(Box<crate::grpc::GrpcBackend>),
 }
 
-/// Builder for [`SpringConfigClient`].
+/// Builder for [`SpringConfigClient`], created by [`SpringConfigClient::builder`].
 #[derive(Debug, Clone)]
 pub struct SpringConfigClientBuilder {
     base_url: Url,
@@ -76,23 +78,33 @@ pub struct SpringConfigClientBuilder {
 impl SpringConfigClientBuilder {
     /// Selects the protocol used to reach the config server. Defaults to [`Transport::Http`].
     ///
-    /// With `Transport::Grpc` the base URL is the gRPC endpoint, such as
-    /// `http://config-server:9090` or `https://config.example.org`, without a path.
-    /// Every other builder setting applies to both transports: headers are sent as
-    /// gRPC metadata, and when no timeout is set gRPC calls get a 30 second deadline.
+    /// With `Transport::Grpc` the base URL is the gRPC endpoint: `http://` for plaintext
+    /// HTTP/2 or `https://` for TLS, such as `http://config-server:9090`. Any other scheme,
+    /// a path other than `/`, or a user name or password in the URL makes
+    /// [`build`](Self::build) return `Error::InvalidGrpcEndpoint`. Every other builder
+    /// setting applies to both transports: headers and credentials are sent as gRPC
+    /// metadata, and when no timeout is set gRPC calls get a 30 second deadline.
     pub fn transport(mut self, transport: Transport) -> Self {
         self.transport = transport;
         self
     }
 
-    /// Sets a default label used when a request does not provide one explicitly.
+    /// Sets the label (a branch, tag or commit) used when a request does not set one.
+    ///
+    /// Whitespace is trimmed and an empty value clears the default. With no label at all,
+    /// the server uses its own default label. Over HTTP a `/` in a label, as in
+    /// `release/1.0`, is sent as `(_)`, as Spring expects; over gRPC the label is sent
+    /// with `/`, and a `(_)` is turned back into `/`.
     pub fn default_label(mut self, label: impl Into<String>) -> Self {
         let label = label.into().trim().to_string();
         self.default_label = if label.is_empty() { None } else { Some(label) };
         self
     }
 
-    /// Configures HTTP Basic authentication.
+    /// Sets Basic authentication, sent as the `Authorization` header over HTTP and as
+    /// `authorization` metadata over gRPC.
+    ///
+    /// Replaces credentials from an earlier `basic_auth` or `bearer_auth` call.
     pub fn basic_auth(mut self, username: impl Into<String>, password: impl Into<String>) -> Self {
         self.auth = Some(Auth::Basic {
             username: username.into(),
@@ -101,59 +113,78 @@ impl SpringConfigClientBuilder {
         self
     }
 
-    /// Configures Bearer token authentication.
+    /// Sets a Bearer token, sent as `Authorization: Bearer <token>` over HTTP and as
+    /// `authorization` metadata over gRPC.
+    ///
+    /// Replaces credentials from an earlier `basic_auth` or `bearer_auth` call.
     pub fn bearer_auth(mut self, token: impl Into<String>) -> Self {
         self.auth = Some(Auth::Bearer(token.into()));
         self
     }
 
-    /// Disables TLS certificate validation.
+    /// Accepts any server certificate, on both transports: self-signed, expired or issued
+    /// for another host.
     ///
-    /// This should only be enabled for development or controlled test environments
-    /// that use self-signed or otherwise untrusted certificates.
+    /// Both transports trust only the Mozilla root certificates bundled with the crate, not
+    /// the operating system's certificate store, so a server with a self-signed or
+    /// private-CA certificate fails the TLS handshake unless this is enabled. Use it only in
+    /// development or tests.
     pub fn danger_accept_invalid_certs(mut self, enabled: bool) -> Self {
         self.accept_invalid_certs = enabled;
         self
     }
 
-    /// Disables TLS hostname validation.
+    /// Accepts a server certificate issued for a different host name, on both transports.
     ///
-    /// This should only be enabled for development or controlled test environments
-    /// where the certificate hostname does not match the requested host.
+    /// The certificate chain is still verified against the bundled root certificates. Use
+    /// it only in development or tests.
     pub fn danger_accept_invalid_hostnames(mut self, enabled: bool) -> Self {
         self.accept_invalid_hostnames = enabled;
         self
     }
 
-    /// Disables both TLS certificate and hostname validation.
+    /// Sets both [`danger_accept_invalid_certs`](Self::danger_accept_invalid_certs) and
+    /// [`danger_accept_invalid_hostnames`](Self::danger_accept_invalid_hostnames) to `enabled`.
     ///
-    /// This is a convenience method for local development or smoke tests against
-    /// environments with broken or private TLS setups. Do not enable this in production.
+    /// Use it only in development or tests against servers with self-signed or private
+    /// certificates, never in production.
     pub fn danger_accept_invalid_tls(mut self, enabled: bool) -> Self {
         self.accept_invalid_certs = enabled;
         self.accept_invalid_hostnames = enabled;
         self
     }
 
-    /// Sets the total request timeout.
+    /// Sets the time limit for each call.
+    ///
+    /// Over HTTP it covers the whole request, from connecting until the body is read, and
+    /// there is no limit by default. Over gRPC it is the deadline of each call and is also
+    /// sent to the server as `grpc-timeout`; the default is 30 seconds.
     pub fn timeout(mut self, timeout: Duration) -> Self {
         self.timeout = Some(timeout);
         self
     }
 
-    /// Sets the connect timeout.
+    /// Sets the time limit for opening a connection, on both transports.
+    ///
+    /// No separate connect limit is set by default.
     pub fn connect_timeout(mut self, timeout: Duration) -> Self {
         self.connect_timeout = Some(timeout);
         self
     }
 
-    /// Sets the User-Agent header.
+    /// Sets the `User-Agent` sent with every request. Defaults to `scconfig-rs/<version>`.
+    ///
+    /// Over gRPC, tonic appends its own `tonic/<version>` to the value.
     pub fn user_agent(mut self, value: impl Into<String>) -> Self {
         self.user_agent = Some(value.into());
         self
     }
 
-    /// Adds a default HTTP header that will be sent with every request.
+    /// Adds a header sent with every request: an HTTP header, or metadata over gRPC.
+    ///
+    /// Setting the same name again replaces the earlier value. Returns
+    /// [`Error::InvalidHeaderName`] or [`Error::InvalidHeaderValue`] when the name or value
+    /// is not valid in a header.
     pub fn header(mut self, name: impl AsRef<str>, value: impl AsRef<str>) -> Result<Self> {
         let name_string = name.as_ref().to_string();
         let value_string = value.as_ref().to_string();
@@ -171,6 +202,15 @@ impl SpringConfigClientBuilder {
     }
 
     /// Builds the client.
+    ///
+    /// No connection is opened until the first fetch call, so `build` can run outside a
+    /// Tokio runtime. The fetch methods need one.
+    ///
+    /// Over HTTP, returns [`Error::Transport`] when the HTTP client cannot be created, for
+    /// example because the user agent is not a valid header value. Over gRPC, returns
+    /// `Error::InvalidGrpcEndpoint` when the base URL is not a usable endpoint, and
+    /// [`Error::InvalidHeaderValue`] when the user agent or bearer token cannot be sent as
+    /// metadata.
     pub fn build(self) -> Result<SpringConfigClient> {
         let user_agent = self
             .user_agent
@@ -237,7 +277,16 @@ impl SpringConfigClientBuilder {
     }
 }
 
-/// Async Spring Cloud Config client for Rust applications.
+/// Async client for Spring Cloud Config Server, or, over gRPC, for a server that implements
+/// `configserver.v1.ConfigService`.
+///
+/// Create one with [`SpringConfigClient::builder`]. Clones share the same HTTP connection
+/// pool or gRPC channel. The fetch methods need a Tokio runtime.
+///
+/// Over HTTP, connection and I/O failures are [`Error::Transport`], and a non-success
+/// status is [`Error::HttpStatus`], which carries the response body. Over gRPC, a failed
+/// call is `Error::GrpcStatus`; an unreachable server shows up there with code
+/// `Unavailable`.
 #[derive(Debug, Clone)]
 pub struct SpringConfigClient {
     base_url: Url,
@@ -247,9 +296,13 @@ pub struct SpringConfigClient {
 }
 
 impl SpringConfigClient {
-    /// Creates a new builder from the Config Server base URL.
+    /// Creates a new builder from the config server base URL.
     ///
-    /// The base URL may already contain a Config Server prefix such as `/config`.
+    /// Over HTTP the base URL may include a path prefix such as `/config`. Over gRPC it is
+    /// the endpoint and cannot have a path; see [`SpringConfigClientBuilder::transport`].
+    ///
+    /// Returns [`Error::InvalidBaseUrl`] when the URL does not parse and
+    /// [`Error::InvalidBaseUrlShape`] when it has a query string or fragment.
     pub fn builder(base_url: impl AsRef<str>) -> Result<SpringConfigClientBuilder> {
         let base_url_string = base_url.as_ref().trim().to_string();
         let base_url = Url::parse(&base_url_string)
@@ -282,7 +335,16 @@ impl SpringConfigClient {
         }
     }
 
-    /// Fetches the Spring `Environment` JSON payload.
+    /// Fetches the [`Environment`]: the property sources, highest precedence first.
+    ///
+    /// Over HTTP this is `GET /{application}/{profile}[/{label}]`; over gRPC, the
+    /// `GetEnvironment` RPC. Placeholders are left unresolved, as Spring's JSON endpoint
+    /// leaves them, so [`EnvironmentRequest::resolve_placeholders`] has no effect here.
+    ///
+    /// Over gRPC the result is shaped like Spring's JSON: `name` is the requested
+    /// application, `profiles` holds the requested profiles as one comma-joined entry
+    /// (`["dev,aws"]`), `label` is the request's label, else the builder's default label,
+    /// or `None` when neither is set, and `version` is `None` when the server sends none.
     pub async fn fetch_environment(&self, request: &EnvironmentRequest) -> Result<Environment> {
         match &self.backend {
             Backend::Http(client) => self.http_environment(client, request).await,
@@ -310,6 +372,9 @@ impl SpringConfigClient {
     }
 
     /// Fetches the effective configuration and deserializes it into a Rust type.
+    ///
+    /// Same as [`fetch_environment`](Self::fetch_environment) followed by
+    /// [`Environment::deserialize`]. A value that does not fit `T` is [`Error::Bind`].
     pub async fn fetch_typed<T>(&self, request: &EnvironmentRequest) -> Result<T>
     where
         T: serde::de::DeserializeOwned,
@@ -317,7 +382,17 @@ impl SpringConfigClient {
         self.fetch_environment(request).await?.deserialize()
     }
 
-    /// Fetches an alternative-format environment representation as UTF-8 text.
+    /// Fetches the environment rendered as YAML or Java properties text.
+    ///
+    /// Over HTTP this is `GET /{application}-{profile}.{ext}`, or
+    /// `GET /{label}/{application}-{profile}.{ext}` when the request or the builder sets a
+    /// label, with `ext` taken from `format`. A body that is not UTF-8 is [`Error::Utf8`].
+    /// Over gRPC it is the `GetRenderedEnvironment` RPC.
+    ///
+    /// Over HTTP, `resolvePlaceholders` is sent only when
+    /// [`EnvironmentRequest::resolve_placeholders`] was called; otherwise the server default
+    /// applies, and Spring resolves placeholders by default. Over gRPC the request's choice
+    /// is sent, or `true` when it made none.
     pub async fn fetch_environment_as_text(
         &self,
         request: &EnvironmentRequest,
@@ -344,7 +419,12 @@ impl SpringConfigClient {
         self.read_text(response, &url).await
     }
 
-    /// Fetches an alternative-format environment representation and parses it into a document.
+    /// Fetches the environment as YAML or Java properties, like
+    /// [`fetch_environment_as_text`](Self::fetch_environment_as_text), and parses it.
+    ///
+    /// `Yml` and `Yaml` give [`ConfigDocument::Yaml`], and `Properties` gives
+    /// [`ConfigDocument::Properties`]. Text that does not parse is [`Error::Yaml`] or
+    /// [`Error::Properties`].
     pub async fn fetch_environment_document(
         &self,
         request: &EnvironmentRequest,
@@ -370,10 +450,17 @@ impl SpringConfigClient {
         ConfigDocument::from_text(&origin, document_format, text)
     }
 
-    /// Fetches a resource from the plain-text Spring endpoint.
+    /// Fetches a file from the config repository as raw bytes.
     ///
-    /// The request always includes `Accept: application/octet-stream` so the same API works
-    /// for both text and binary files.
+    /// Over HTTP this is `GET /{application}/{profile}/{label}/{path}`, or
+    /// `GET /{application}/{profile}/{path}?useDefaultLabel=true` when neither the request
+    /// nor the builder sets a label. It sends `Accept: application/octet-stream`, so Spring
+    /// returns the file as stored, without resolving placeholders, and binary files arrive
+    /// intact. Over gRPC it is the `GetFile` RPC, which also asks for the file without
+    /// placeholder resolution.
+    ///
+    /// [`ConfigResource::content_type`] is whatever the server reports, or `None` when it
+    /// reports none.
     pub async fn fetch_resource(&self, request: &ResourceRequest) -> Result<ConfigResource> {
         match &self.backend {
             Backend::Http(client) => self.http_resource(client, request).await,
@@ -421,6 +508,11 @@ impl SpringConfigClient {
     }
 
     /// Fetches and parses a resource into a [`ConfigDocument`].
+    ///
+    /// The format comes from [`ConfigResource::format`]. Files that are not JSON, YAML,
+    /// TOML or Java properties come back as [`ConfigDocument::Text`] or
+    /// [`ConfigDocument::Binary`]. Content in any format other than binary must be valid
+    /// UTF-8 and valid for that format; the errors are those of [`ConfigResource::parse`].
     pub async fn fetch_resource_document(
         &self,
         request: &ResourceRequest,
@@ -429,6 +521,9 @@ impl SpringConfigClient {
     }
 
     /// Fetches a resource and deserializes it into a Rust type.
+    ///
+    /// Works for files detected as JSON, YAML, TOML or Java properties (see
+    /// [`ConfigResource::format`]); other content is [`Error::UnsupportedBindingFormat`].
     pub async fn fetch_resource_typed<T>(&self, request: &ResourceRequest) -> Result<T>
     where
         T: serde::de::DeserializeOwned,

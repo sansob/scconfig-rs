@@ -1,13 +1,20 @@
 use crate::{Error, Result};
 
-/// Output format for the Spring alternative-format environment endpoints.
+/// Output format for [`fetch_environment_as_text`] and [`fetch_environment_document`].
+///
+/// Over HTTP the variant picks the file suffix in Spring's alternative-format URL, such
+/// as `/{application}-{profile}.yml`. Over gRPC `Yml` and `Yaml` both ask
+/// `GetRenderedEnvironment` for YAML.
+///
+/// [`fetch_environment_as_text`]: crate::SpringConfigClient::fetch_environment_as_text
+/// [`fetch_environment_document`]: crate::SpringConfigClient::fetch_environment_document
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EnvironmentFormat {
-    /// YAML output using the `.yml` suffix.
+    /// YAML. Over HTTP the file suffix is `.yml`.
     Yml,
-    /// YAML output using the `.yaml` suffix.
+    /// YAML. Over HTTP the file suffix is `.yaml`.
     Yaml,
-    /// Java properties output using the `.properties` suffix.
+    /// Java properties. Over HTTP the file suffix is `.properties`.
     Properties,
 }
 
@@ -21,7 +28,16 @@ impl EnvironmentFormat {
     }
 }
 
-/// A request for the Spring `Environment` endpoint.
+/// Selects the environment to fetch: an application, its profiles and an optional label.
+///
+/// [`fetch_environment`] and [`fetch_typed`] take it on its own;
+/// [`fetch_environment_as_text`] and [`fetch_environment_document`] take it with an
+/// [`EnvironmentFormat`].
+///
+/// [`fetch_environment`]: crate::SpringConfigClient::fetch_environment
+/// [`fetch_typed`]: crate::SpringConfigClient::fetch_typed
+/// [`fetch_environment_as_text`]: crate::SpringConfigClient::fetch_environment_as_text
+/// [`fetch_environment_document`]: crate::SpringConfigClient::fetch_environment_document
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EnvironmentRequest {
     application: String,
@@ -31,7 +47,11 @@ pub struct EnvironmentRequest {
 }
 
 impl EnvironmentRequest {
-    /// Creates a new environment request.
+    /// Creates a request for `application` with the given profiles.
+    ///
+    /// The name and profiles are trimmed, and blank profiles are dropped. Returns
+    /// [`Error::EmptyApplication`] if the name is blank, or [`Error::EmptyProfiles`] if no
+    /// profile is left.
     pub fn new<A, I, P>(application: A, profiles: I) -> Result<Self>
     where
         A: Into<String>,
@@ -49,18 +69,35 @@ impl EnvironmentRequest {
         })
     }
 
-    /// Overrides the git label, branch, tag, or commit for this request.
+    /// Sets the label (a branch, tag or commit) for this request.
+    ///
+    /// It takes precedence over the client's
+    /// [`default_label`](crate::SpringConfigClientBuilder::default_label); a blank value
+    /// clears this request's label, so the default label applies again. Over HTTP a `/` is
+    /// sent as `(_)`, as Spring expects, and over gRPC a `(_)` is sent as `/`, so
+    /// `release/1.0` and `release(_)1.0` name the same label on both.
     pub fn label(mut self, label: impl Into<String>) -> Self {
         let label = label.into().trim().to_string();
         self.label = if label.is_empty() { None } else { Some(label) };
         self
     }
 
-    /// Controls placeholder resolution for the YAML and properties endpoints.
+    /// Sets whether the server resolves `${...}` placeholders in rendered YAML and
+    /// properties.
     ///
-    /// Over HTTP this sets the `resolvePlaceholders` query parameter. When it is never
-    /// called, no parameter is sent and the server default applies (Spring resolves
-    /// placeholders in these formats by default).
+    /// Only [`fetch_environment_as_text`] and [`fetch_environment_document`] use it.
+    /// [`fetch_environment`] and [`fetch_typed`] never ask for resolution, and Spring's
+    /// JSON endpoint does not resolve either.
+    ///
+    /// Over HTTP this sends `resolvePlaceholders=true` or `false`. If it is never called,
+    /// no parameter is sent and the server default applies (Spring resolves by default).
+    /// Over gRPC the value goes into the `GetRenderedEnvironment` request, and `true` is
+    /// sent if it is never called.
+    ///
+    /// [`fetch_environment`]: crate::SpringConfigClient::fetch_environment
+    /// [`fetch_typed`]: crate::SpringConfigClient::fetch_typed
+    /// [`fetch_environment_as_text`]: crate::SpringConfigClient::fetch_environment_as_text
+    /// [`fetch_environment_document`]: crate::SpringConfigClient::fetch_environment_document
     pub fn resolve_placeholders(mut self, enabled: bool) -> Self {
         self.resolve_placeholders = Some(enabled);
         self
@@ -76,17 +113,24 @@ impl EnvironmentRequest {
         &self.profiles
     }
 
-    /// Returns the explicit label, when set.
+    /// Returns the label set on this request, if any. The client's default label is not
+    /// included.
     pub fn label_ref(&self) -> Option<&str> {
         self.label.as_deref()
     }
 
-    /// Returns whether placeholder resolution should be requested for alternative formats.
+    /// Returns `true` only if [`resolve_placeholders(true)`](Self::resolve_placeholders)
+    /// was called.
+    ///
+    /// `false` also covers the case where it was never called. Then the HTTP client lets
+    /// the server decide (Spring resolves by default) and the gRPC client asks for
+    /// resolution.
     pub fn resolve_placeholders_enabled(&self) -> bool {
         self.resolve_placeholders.unwrap_or(false)
     }
 
-    /// The explicit placeholder choice, or `None` to leave it to the server default.
+    /// Returns the caller's placeholder choice, or `None` if `resolve_placeholders` was
+    /// never called. HTTP then sends no parameter; gRPC sends `true`.
     pub(crate) fn resolve_placeholders_choice(&self) -> Option<bool> {
         self.resolve_placeholders
     }
@@ -96,7 +140,16 @@ impl EnvironmentRequest {
     }
 }
 
-/// A request for the plain-text Spring resource endpoint.
+/// Selects a file to fetch: an application, its profiles, an optional label and a path.
+///
+/// [`fetch_resource`], [`fetch_resource_document`] and [`fetch_resource_typed`] take it.
+/// Over HTTP the file comes from `GET /{application}/{profile}/{label}/{path}`, or from
+/// `GET /{application}/{profile}/{path}?useDefaultLabel=true` when there is no label; over
+/// gRPC from the `GetFile` call.
+///
+/// [`fetch_resource`]: crate::SpringConfigClient::fetch_resource
+/// [`fetch_resource_document`]: crate::SpringConfigClient::fetch_resource_document
+/// [`fetch_resource_typed`]: crate::SpringConfigClient::fetch_resource_typed
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResourceRequest {
     application: String,
@@ -106,7 +159,12 @@ pub struct ResourceRequest {
 }
 
 impl ResourceRequest {
-    /// Creates a new resource request.
+    /// Creates a request for the file at `path`.
+    ///
+    /// The name and profiles are trimmed, and blank profiles are dropped. In `path`,
+    /// backslashes become `/`, slashes at either end are removed, and then surrounding
+    /// whitespace is trimmed. Returns [`Error::EmptyApplication`], [`Error::EmptyProfiles`],
+    /// or [`Error::EmptyResourcePath`] if the name, every profile, or the path is blank.
     pub fn new<A, I, P, R>(application: A, profiles: I, path: R) -> Result<Self>
     where
         A: Into<String>,
@@ -129,7 +187,13 @@ impl ResourceRequest {
         })
     }
 
-    /// Overrides the git label, branch, tag, or commit for this request.
+    /// Sets the label (a branch, tag or commit) for this request.
+    ///
+    /// It takes precedence over the client's
+    /// [`default_label`](crate::SpringConfigClientBuilder::default_label); a blank value
+    /// clears this request's label, so the default label applies again. Over HTTP a `/` is
+    /// sent as `(_)`, as Spring expects, and over gRPC a `(_)` is sent as `/`. When neither
+    /// this label nor a default label is set, the HTTP request adds `?useDefaultLabel=true`.
     pub fn label(mut self, label: impl Into<String>) -> Self {
         let label = label.into().trim().to_string();
         self.label = if label.is_empty() { None } else { Some(label) };
@@ -146,12 +210,13 @@ impl ResourceRequest {
         &self.profiles
     }
 
-    /// Returns the explicit label, when set.
+    /// Returns the label set on this request, if any. The client's default label is not
+    /// included.
     pub fn label_ref(&self) -> Option<&str> {
         self.label.as_deref()
     }
 
-    /// Returns the resource path.
+    /// Returns the file path, normalized as described in [`new`](Self::new).
     pub fn path(&self) -> &str {
         &self.path
     }

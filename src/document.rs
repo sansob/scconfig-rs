@@ -285,7 +285,7 @@ impl PropertiesDocument {
 ///
 /// Over HTTP it comes from `GET /{application}/{profile}/{label}/{path}`, or from
 /// `GET /{application}/{profile}/{path}?useDefaultLabel=true` when there is no label; over
-/// gRPC from `GetFile`.
+/// gRPC from the contract's `fetch_file`.
 ///
 /// [`fetch_resource`]: crate::SpringConfigClient::fetch_resource
 #[derive(Debug, Clone, PartialEq)]
@@ -320,9 +320,10 @@ impl ConfigResource {
     ///
     /// Over HTTP this is the request URL, including `?useDefaultLabel=true` when neither a
     /// request label nor a default label was set; it is not updated after redirects. Over
-    /// gRPC it is a description of the call, such as
-    /// `http://config:9090/configserver.v1.ConfigService/GetFile app/dev/main/nginx.conf`,
-    /// not a URL you can open.
+    /// gRPC it is a description of the call: endpoint, the contract's service and method,
+    /// then the selector and path, such as
+    /// `http://config:9090/example.config.v1.ConfigStore/ReadFile app/dev/main/server.conf`.
+    /// That is not a URL you can open.
     pub fn url(&self) -> &str {
         &self.url
     }

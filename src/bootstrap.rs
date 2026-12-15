@@ -27,6 +27,8 @@ pub struct BootstrapConfig {
     accept_invalid_tls: bool,
     timeout: Option<Duration>,
     transport: Transport,
+    #[cfg(feature = "grpc")]
+    grpc_contract: Option<crate::grpc::ContractHandle>,
 }
 
 impl BootstrapConfig {
@@ -90,6 +92,8 @@ impl BootstrapConfig {
             accept_invalid_tls: false,
             timeout: None,
             transport: Transport::Http,
+            #[cfg(feature = "grpc")]
+            grpc_contract: None,
         }
         .validate()
     }
@@ -115,7 +119,7 @@ impl BootstrapConfig {
     /// - `SPRING_CONFIG_TIMEOUT_SECS`: the request timeout in whole seconds; see
     ///   [`timeout`](Self::timeout) for what happens when it is unset
     /// - `SPRING_CONFIG_TRANSPORT`: `http` (default) or `grpc`; `grpc` needs the `grpc`
-    ///   cargo feature
+    ///   cargo feature and a contract set with `grpc_contract` before a client is built
     ///
     /// The boolean and transport values are case-insensitive. The URL is not checked until
     /// [`build_client`](Self::build_client).
@@ -162,6 +166,8 @@ impl BootstrapConfig {
             accept_invalid_tls,
             timeout,
             transport,
+            #[cfg(feature = "grpc")]
+            grpc_contract: None,
         }
         .validate()
     }
@@ -225,9 +231,24 @@ impl BootstrapConfig {
     /// Without this call the transport is [`Transport::Http`], or for
     /// [`from_env`](Self::from_env) the value of `SPRING_CONFIG_TRANSPORT`. With
     /// `Transport::Grpc` the server URL is the gRPC endpoint: `http://` for plaintext or
-    /// `https://` for TLS, such as `http://config-server:9090`, with no path.
+    /// `https://` for TLS, such as `http://config-server:9090`, with no path, and a
+    /// contract must be set with `grpc_contract`.
     pub fn transport(mut self, transport: Transport) -> Self {
         self.transport = transport;
+        self
+    }
+
+    /// Sets the contract used when the transport is gRPC, whether that comes from
+    /// `SPRING_CONFIG_TRANSPORT=grpc` or from [`transport`](Self::transport). It is ignored
+    /// over HTTP, so a service can always set it and let the environment pick the
+    /// transport. Needs the `grpc` cargo feature.
+    ///
+    /// Two configurations compare equal only if they hold the same contract instance;
+    /// clones share it.
+    #[cfg(feature = "grpc")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "grpc")))]
+    pub fn grpc_contract(mut self, contract: impl crate::grpc::GrpcContract) -> Self {
+        self.grpc_contract = Some(crate::grpc::ContractHandle::new(contract));
         self
     }
 
@@ -260,11 +281,17 @@ impl BootstrapConfig {
     ///
     /// Returns [`Error::InvalidBaseUrl`] when the server URL does not parse and
     /// [`Error::InvalidBaseUrlShape`] when it has a query string or fragment. With the gRPC
-    /// transport, a URL that is not `http://` or `https://`, or that has a path or
+    /// transport, a missing contract returns `Error::MissingGrpcContract` (see
+    /// `grpc_contract`), a URL that is not `http://` or `https://`, or that has a path or
     /// credentials, returns `Error::InvalidGrpcEndpoint`, and a bearer token that cannot be
     /// sent as metadata returns [`Error::InvalidHeaderValue`].
     pub fn build_client(&self) -> Result<SpringConfigClient> {
         let mut builder = SpringConfigClient::builder(&self.server_url)?.transport(self.transport);
+
+        #[cfg(feature = "grpc")]
+        if let Some(contract) = &self.grpc_contract {
+            builder = builder.grpc_contract_handle(contract.clone());
+        }
 
         if self.accept_invalid_tls {
             builder = builder.danger_accept_invalid_tls(true);

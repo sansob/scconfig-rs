@@ -40,15 +40,16 @@ impl Auth {
 
 /// The protocol a [`SpringConfigClient`] uses to reach the config server.
 ///
-/// Set it with [`SpringConfigClientBuilder::transport`].
+/// Set it with [`SpringConfigClientBuilder::transport`], or, for gRPC, with
+/// `SpringConfigClientBuilder::grpc`, which also attaches the contract.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum Transport {
     /// The Spring Cloud Config Server HTTP API. This is the default.
     #[default]
     Http,
-    /// gRPC, against a server that implements `configserver.v1.ConfigService`
-    /// (the contract ships with the crate in `proto/`). Needs the `grpc` cargo feature.
+    /// gRPC, through a contract you implement for your service (`grpc::GrpcContract`).
+    /// Needs the `grpc` cargo feature.
     #[cfg(feature = "grpc")]
     Grpc,
 }
@@ -73,17 +74,43 @@ pub struct SpringConfigClientBuilder {
     user_agent: Option<String>,
     headers: HeaderMap,
     transport: Transport,
+    #[cfg(feature = "grpc")]
+    grpc_contract: Option<crate::grpc::ContractHandle>,
 }
 
 impl SpringConfigClientBuilder {
+    /// Selects the gRPC transport, with the contract that maps the client's requests to
+    /// your service. Needs the `grpc` cargo feature.
+    ///
+    /// The same as [`transport(Transport::Grpc)`](Self::transport) plus the contract.
+    /// The base URL is then the gRPC endpoint; see [`transport`](Self::transport).
+    /// Calling it again replaces the contract, and a later `transport(Transport::Http)`
+    /// switches back to HTTP and ignores the contract. See [`crate::grpc`] for how to
+    /// write a contract.
+    #[cfg(feature = "grpc")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "grpc")))]
+    pub fn grpc(mut self, contract: impl crate::grpc::GrpcContract) -> Self {
+        self.grpc_contract = Some(crate::grpc::ContractHandle::new(contract));
+        self.transport = Transport::Grpc;
+        self
+    }
+
+    #[cfg(feature = "grpc")]
+    pub(crate) fn grpc_contract_handle(mut self, contract: crate::grpc::ContractHandle) -> Self {
+        self.grpc_contract = Some(contract);
+        self
+    }
+
     /// Selects the protocol used to reach the config server. Defaults to [`Transport::Http`].
     ///
     /// With `Transport::Grpc` the base URL is the gRPC endpoint: `http://` for plaintext
     /// HTTP/2 or `https://` for TLS, such as `http://config-server:9090`. Any other scheme,
     /// a path other than `/`, or a user name or password in the URL makes
-    /// [`build`](Self::build) return `Error::InvalidGrpcEndpoint`. Every other builder
-    /// setting applies to both transports: headers and credentials are sent as gRPC
-    /// metadata, and when no timeout is set gRPC calls get a 30 second deadline.
+    /// [`build`](Self::build) return `Error::InvalidGrpcEndpoint`. gRPC also needs a
+    /// contract, which `grpc` sets together with the transport; without one, `build`
+    /// returns `Error::MissingGrpcContract`. Every other builder setting applies to both
+    /// transports: headers and credentials are sent as gRPC metadata, and when no timeout
+    /// is set gRPC calls get a 30 second deadline.
     pub fn transport(mut self, transport: Transport) -> Self {
         self.transport = transport;
         self
@@ -208,9 +235,9 @@ impl SpringConfigClientBuilder {
     ///
     /// Over HTTP, returns [`Error::Transport`] when the HTTP client cannot be created, for
     /// example because the user agent is not a valid header value. Over gRPC, returns
-    /// `Error::InvalidGrpcEndpoint` when the base URL is not a usable endpoint, and
-    /// [`Error::InvalidHeaderValue`] when the user agent or bearer token cannot be sent as
-    /// metadata.
+    /// `Error::MissingGrpcContract` when no contract was set, `Error::InvalidGrpcEndpoint`
+    /// when the base URL is not a usable endpoint, and [`Error::InvalidHeaderValue`] when
+    /// the user agent or bearer token cannot be sent as metadata.
     pub fn build(self) -> Result<SpringConfigClient> {
         let user_agent = self
             .user_agent
@@ -232,6 +259,10 @@ impl SpringConfigClientBuilder {
                     user_agent: &user_agent,
                     headers: &self.headers,
                     authorization: self.auth.as_ref().map(Auth::header_value),
+                    contract: self
+                        .grpc_contract
+                        .clone()
+                        .ok_or(Error::MissingGrpcContract)?,
                 },
             )?)),
         };
@@ -277,8 +308,8 @@ impl SpringConfigClientBuilder {
     }
 }
 
-/// Async client for Spring Cloud Config Server, or, over gRPC, for a server that implements
-/// `configserver.v1.ConfigService`.
+/// Async client for Spring Cloud Config Server, or, over gRPC, for any configuration
+/// service you write a contract for (the `grpc` module, with the `grpc` feature).
 ///
 /// Create one with [`SpringConfigClient::builder`]. Clones share the same HTTP connection
 /// pool or gRPC channel. The fetch methods need a Tokio runtime.
@@ -323,6 +354,8 @@ impl SpringConfigClient {
             user_agent: None,
             headers: HeaderMap::new(),
             transport: Transport::Http,
+            #[cfg(feature = "grpc")]
+            grpc_contract: None,
         })
     }
 
@@ -335,16 +368,17 @@ impl SpringConfigClient {
         }
     }
 
-    /// Fetches the [`Environment`]: the property sources, highest precedence first.
+    /// Fetches the [`Environment`]: its property sources, with the ones that win listed first.
     ///
     /// Over HTTP this is `GET /{application}/{profile}[/{label}]`; over gRPC, the
-    /// `GetEnvironment` RPC. Placeholders are left unresolved, as Spring's JSON endpoint
-    /// leaves them, so [`EnvironmentRequest::resolve_placeholders`] has no effect here.
+    /// contract's `fetch_environment`. Placeholders are left unresolved, as Spring's JSON
+    /// endpoint leaves them, so [`EnvironmentRequest::resolve_placeholders`] has no effect
+    /// here.
     ///
-    /// Over gRPC the result is shaped like Spring's JSON: `name` is the requested
-    /// application, `profiles` holds the requested profiles as one comma-joined entry
-    /// (`["dev,aws"]`), `label` is the request's label, else the builder's default label,
-    /// or `None` when neither is set, and `version` is `None` when the server sends none.
+    /// Over gRPC the contract builds the result. With `EnvironmentCall::environment` it is
+    /// shaped like Spring's JSON: `name` is the requested application, `profiles` holds
+    /// the requested profiles as one comma-joined entry (`["dev,aws"]`), and `label` is the
+    /// request's label, else the builder's default label, or `None` when neither is set.
     pub async fn fetch_environment(&self, request: &EnvironmentRequest) -> Result<Environment> {
         match &self.backend {
             Backend::Http(client) => self.http_environment(client, request).await,
@@ -387,12 +421,12 @@ impl SpringConfigClient {
     /// Over HTTP this is `GET /{application}-{profile}.{ext}`, or
     /// `GET /{label}/{application}-{profile}.{ext}` when the request or the builder sets a
     /// label, with `ext` taken from `format`. A body that is not UTF-8 is [`Error::Utf8`].
-    /// Over gRPC it is the `GetRenderedEnvironment` RPC.
+    /// Over gRPC it is the contract's `fetch_rendered_environment`.
     ///
     /// Over HTTP, `resolvePlaceholders` is sent only when
     /// [`EnvironmentRequest::resolve_placeholders`] was called; otherwise the server default
-    /// applies, and Spring resolves placeholders by default. Over gRPC the request's choice
-    /// is sent, or `true` when it made none.
+    /// applies, and Spring resolves placeholders by default. Over gRPC the contract gets
+    /// the same choice from `RenderedEnvironmentCall::resolve_placeholders`.
     pub async fn fetch_environment_as_text(
         &self,
         request: &EnvironmentRequest,
@@ -433,13 +467,7 @@ impl SpringConfigClient {
         let origin = match &self.backend {
             Backend::Http(_) => self.environment_url(request, Some(format))?.to_string(),
             #[cfg(feature = "grpc")]
-            Backend::Grpc(grpc) => grpc.describe(
-                "GetRenderedEnvironment",
-                request.application(),
-                request.profiles(),
-                request.label_ref().or(self.default_label.as_deref()),
-                None,
-            ),
+            Backend::Grpc(grpc) => grpc.describe_rendered(request, self.default_label.as_deref()),
         };
         let text = self.fetch_environment_as_text(request, format).await?;
         let document_format = match format {
@@ -456,8 +484,8 @@ impl SpringConfigClient {
     /// `GET /{application}/{profile}/{path}?useDefaultLabel=true` when neither the request
     /// nor the builder sets a label. It sends `Accept: application/octet-stream`, so Spring
     /// returns the file as stored, without resolving placeholders, and binary files arrive
-    /// intact. Over gRPC it is the `GetFile` RPC, which also asks for the file without
-    /// placeholder resolution.
+    /// intact. Over gRPC it is the contract's `fetch_file`, which asks for the file the
+    /// same way, without placeholder resolution.
     ///
     /// [`ConfigResource::content_type`] is whatever the server reports, or `None` when it
     /// reports none.

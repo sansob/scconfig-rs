@@ -1,424 +1,424 @@
-//! gRPC transport for config servers that implement `configserver.v1.ConfigService`
-//! (cargo feature `grpc`). The contract ships with the crate in `proto/`, and the Rust
-//! code generated from it is checked in under `generated/`, so builds need no `protoc`.
+//! gRPC transport with a contract you supply (cargo feature `grpc`).
+//!
+//! The crate ships no `.proto` file and no generated code. Instead you implement
+//! [`GrpcContract`] once for your service, with the client that `tonic-prost-build`
+//! generates from your own proto, and select it with
+//! [`SpringConfigClientBuilder::grpc`](crate::SpringConfigClientBuilder::grpc) (or
+//! [`BootstrapConfig::grpc_contract`](crate::BootstrapConfig::grpc_contract)).
+//!
+//! The work is split like this:
+//!
+//! - The crate owns the connection: the channel (created on the first call), TLS with the
+//!   bundled root certificates and the `danger_*` switches, credentials, custom headers,
+//!   the user agent, the deadline, and turning a failed call into
+//!   `Error::GrpcStatus`.
+//! - The contract only maps messages: it turns the [`Selector`] and the request into your
+//!   request message, calls your generated client on [`GrpcChannel`], and turns the reply
+//!   into the crate's types.
+//!
+//! | Client method | Contract method |
+//! | --- | --- |
+//! | `fetch_environment`, `fetch_typed` | [`GrpcContract::fetch_environment`] |
+//! | `fetch_environment_as_text`, `fetch_environment_document` | [`GrpcContract::fetch_rendered_environment`] |
+//! | `fetch_resource`, `fetch_resource_document`, `fetch_resource_typed` | [`GrpcContract::fetch_file`] |
+//!
+//! Use the same tonic minor version as this crate (0.14), because the contract builds its
+//! generated client on [`GrpcChannel`] and returns `tonic::Status`.
 
+mod backend;
+mod channel;
 mod connector;
 
-use std::{sync::Arc, time::Duration};
+use std::future::Future;
 
-use prost::Message;
-use reqwest::{Url, header::HeaderMap};
-use serde_json::{Number, Value};
-use tokio::sync::OnceCell;
-use tonic::{
-    Request, Status,
-    codegen::http::Uri,
-    metadata::{AsciiMetadataValue, MetadataMap},
-    transport::{Channel, Endpoint},
-};
+use tonic::Status;
 
-use connector::Connector;
+use crate::{Environment, EnvironmentFormat, EnvironmentRequest, PropertySource, ResourceRequest};
+
+pub(crate) use backend::{ContractHandle, GrpcBackend, GrpcSettings};
+pub use channel::GrpcChannel;
 pub(crate) use connector::TlsSettings;
 
-use crate::{
-    ConfigResource, Environment, EnvironmentFormat, EnvironmentRequest, Error, PropertySource,
-    ResourceRequest, Result,
-};
+/// 64 MiB, the reply size a contract should accept. tonic's own limit is 4 MiB, which a
+/// large environment can exceed. Pass it to your generated client:
+/// `MyClient::new(call.channel()).max_decoding_message_size(MAX_DECODING_MESSAGE_SIZE)`.
+pub const MAX_DECODING_MESSAGE_SIZE: usize = 64 * 1024 * 1024;
 
-#[allow(dead_code, missing_docs, clippy::all)]
-mod pb {
-    include!("generated/configserver.v1.rs");
-}
+/// How the client talks to one gRPC configuration service.
+///
+/// Implement it with the client tonic generates from your proto. Write the methods as
+/// plain `async fn`; their futures must be `Send`. Only
+/// [`fetch_environment`](Self::fetch_environment) is required. The other two return
+/// `Unimplemented` until you override them, which is fine for a service that has no such
+/// RPC.
+///
+/// Return a failed call's `Status` unchanged (`?` does that). The client wraps it in
+/// `Error::GrpcStatus` together with the endpoint, the method constant for the operation
+/// and [`error_code`](Self::error_code). When a reply cannot be mapped, return a status
+/// of your own, such as `Status::internal("reply has no selector")`.
+///
+/// The trait is not object safe and does not need to be: the client keeps the contract
+/// internally, so `SpringConfigClient` is the same type for HTTP and gRPC.
+///
+/// ```ignore
+/// use scconfig_rs::grpc::{EnvironmentCall, GrpcContract, MAX_DECODING_MESSAGE_SIZE};
+/// use scconfig_rs::{Environment, PropertySource};
+/// use tonic::Status;
+///
+/// struct MyContract;
+///
+/// impl GrpcContract for MyContract {
+///     const SERVICE: &'static str = "example.config.v1.ConfigStore";
+///     const ENVIRONMENT_METHOD: &'static str = "LoadEnvironment";
+///
+///     async fn fetch_environment(&self, call: EnvironmentCall<'_>) -> Result<Environment, Status> {
+///         let selector = call.selector();
+///         let reply = pb::config_store_client::ConfigStoreClient::new(call.channel())
+///             .max_decoding_message_size(MAX_DECODING_MESSAGE_SIZE)
+///             .load_environment(pb::EnvironmentQuery {
+///                 applications: selector.applications().to_vec(),
+///                 profiles: selector.profiles().to_vec(),
+///                 label: selector.label().unwrap_or_default().to_string(),
+///             })
+///             .await?
+///             .into_inner();
+///         let sources = reply.sources.into_iter().map(to_property_source).collect();
+///         Ok(call.environment(reply.version, reply.state, sources))
+///     }
+/// }
+/// ```
+pub trait GrpcContract: Send + Sync + 'static {
+    /// The fully qualified service name, such as `example.config.v1.ConfigStore`. It
+    /// appears in call descriptions ([`ConfigResource::url`](crate::ConfigResource::url)
+    /// and the origin of parse errors).
+    const SERVICE: &'static str;
+    /// The name reported for [`fetch_environment`](Self::fetch_environment), usually the
+    /// RPC name. Ends up in `Error::GrpcStatus::method`.
+    const ENVIRONMENT_METHOD: &'static str = "environment";
+    /// The name reported for
+    /// [`fetch_rendered_environment`](Self::fetch_rendered_environment).
+    const RENDERED_ENVIRONMENT_METHOD: &'static str = "rendered_environment";
+    /// The name reported for [`fetch_file`](Self::fetch_file).
+    const FILE_METHOD: &'static str = "file";
 
-use pb::config_service_client::ConfigServiceClient;
-
-/// Deadline for each call when the builder sets no timeout.
-const DEFAULT_DEADLINE: Duration = Duration::from_secs(30);
-/// Largest response accepted. Large environments can exceed tonic's 4 MiB default.
-const MAX_DECODING_MESSAGE_SIZE: usize = 64 * 1024 * 1024;
-/// How the type URL of a packed `configserver.v1.ErrorDetail` ends. Only the suffix is
-/// compared, so any type URL prefix is accepted.
-const ERROR_DETAIL_TYPE_SUFFIX: &str = "/configserver.v1.ErrorDetail";
-
-/// Settings the client builder hands to the gRPC backend.
-pub(crate) struct GrpcSettings<'a> {
-    pub(crate) base_url: &'a Url,
-    pub(crate) tls: TlsSettings,
-    pub(crate) timeout: Option<Duration>,
-    pub(crate) connect_timeout: Option<Duration>,
-    pub(crate) user_agent: &'a str,
-    pub(crate) headers: &'a HeaderMap,
-    pub(crate) authorization: Option<String>,
-}
-
-/// A `configserver.v1.ConfigService` client.
-#[derive(Debug, Clone)]
-pub(crate) struct GrpcBackend {
-    /// The endpoint as `scheme://host[:port]`, without the port when it is the scheme's
-    /// default. Shown in errors and call descriptions.
-    target: String,
-    endpoint: Endpoint,
-    use_tls: bool,
-    tls: TlsSettings,
-    /// Headers and credentials sent with every call.
-    metadata: MetadataMap,
-    deadline: Duration,
-    /// Created on first use: a tonic channel needs a running Tokio runtime, and
-    /// `SpringConfigClientBuilder::build` may be called before one exists.
-    channel: Arc<OnceCell<Channel>>,
-}
-
-impl GrpcBackend {
-    /// Checks that the base URL can serve as a gRPC endpoint and prepares the call
-    /// settings. Nothing connects until the first call.
+    /// Fetches the property sources of an environment, the ones that win listed first. Backs
+    /// `fetch_environment` and `fetch_typed`.
     ///
-    /// Returns `Error::InvalidGrpcEndpoint` for a URL that cannot be used and
-    /// `Error::InvalidHeaderValue` for a user agent or credentials that cannot be sent.
-    pub(crate) fn new(settings: GrpcSettings<'_>) -> Result<Self> {
-        let base_url = settings.base_url;
-        let invalid = |reason| Error::InvalidGrpcEndpoint {
-            endpoint: base_url.to_string(),
-            reason,
-        };
-
-        let use_tls = match base_url.scheme() {
-            "https" => true,
-            "http" => false,
-            _ => return Err(invalid("the scheme must be http or https")),
-        };
-        if !matches!(base_url.path(), "" | "/") {
-            return Err(invalid("a gRPC endpoint cannot have a path"));
-        }
-        if !base_url.username().is_empty() || base_url.password().is_some() {
-            return Err(invalid(
-                "credentials in the URL are not supported; use basic_auth instead",
-            ));
-        }
-        let host = base_url
-            .host_str()
-            .ok_or_else(|| invalid("a host is required"))?;
-        let port = base_url
-            .port_or_known_default()
-            .ok_or_else(|| invalid("a port is required"))?;
-
-        let target = match base_url.port() {
-            Some(port) => format!("{}://{host}:{port}", base_url.scheme()),
-            None => format!("{}://{host}", base_url.scheme()),
-        };
-        let origin: Uri = target
-            .parse()
-            .map_err(|_| invalid("the host cannot be used in a URI"))?;
-        let deadline = settings.timeout.unwrap_or(DEFAULT_DEADLINE);
-        // tonic always connects to `http://host:port`; the connector adds TLS when
-        // `use_tls` is set (see `connector`). `origin` puts the real scheme and host back
-        // into each request.
-        let mut endpoint = Endpoint::from_shared(format!("http://{host}:{port}"))
-            .map_err(|_| invalid("the host cannot be used in a URI"))?
-            .origin(origin)
-            .user_agent(settings.user_agent)
-            .map_err(|_| Error::InvalidHeaderValue {
-                name: "user-agent".to_string(),
-                value: settings.user_agent.to_string(),
-            })?
-            .timeout(deadline);
-        if let Some(connect_timeout) = settings.connect_timeout {
-            endpoint = endpoint.connect_timeout(connect_timeout);
-        }
-
-        let mut metadata = MetadataMap::from_headers(settings.headers.clone());
-        if let Some(authorization) = settings.authorization {
-            let mut value = AsciiMetadataValue::try_from(authorization).map_err(|_| {
-                Error::InvalidHeaderValue {
-                    name: "authorization".to_string(),
-                    value: "<redacted>".to_string(),
-                }
-            })?;
-            value.set_sensitive(true);
-            metadata.insert("authorization", value);
-        }
-
-        Ok(Self {
-            target,
-            endpoint,
-            use_tls,
-            tls: settings.tls,
-            metadata,
-            deadline,
-            channel: Arc::new(OnceCell::new()),
-        })
-    }
-
-    /// Calls `GetEnvironment` and maps the reply to Spring's `Environment` payload.
-    pub(crate) async fn environment(
+    /// Do not ask the server to resolve placeholders; Spring's JSON endpoint returns
+    /// values as written, and the HTTP transport does the same.
+    /// [`EnvironmentCall::environment`] fills in the name, profiles and label.
+    fn fetch_environment(
         &self,
-        request: &EnvironmentRequest,
-        default_label: Option<&str>,
-    ) -> Result<Environment> {
-        const METHOD: &str = "GetEnvironment";
-        let label = request.label_ref().or(default_label);
-        let message = pb::GetEnvironmentRequest {
-            selector: Some(selector(request.application(), request.profiles(), label)),
-            // The Spring JSON endpoint returns values as written.
-            resolve_placeholders: false,
-            known_version: String::new(),
-        };
+        call: EnvironmentCall<'_>,
+    ) -> impl Future<Output = Result<Environment, Status>> + Send;
 
-        let response = self
-            .client()
-            .await
-            .get_environment(self.request(message))
-            .await
-            .map_err(|status| self.status_error(METHOD, status))?
-            .into_inner();
-
-        Ok(Environment {
-            // Name, profiles and label echo the request the way Spring's JSON does:
-            // the profile list comes back as the single comma-joined path segment.
-            name: request.application().to_string(),
-            profiles: vec![request.profiles().join(",")],
-            label: label.map(ToOwned::to_owned),
-            version: non_empty(response.version),
-            state: Some(response.state),
-            property_sources: response
-                .property_sources
-                .into_iter()
-                .map(property_source)
-                .collect(),
-        })
-    }
-
-    /// Calls `GetRenderedEnvironment` and returns the YAML or Java properties text.
-    pub(crate) async fn rendered_environment(
-        &self,
-        request: &EnvironmentRequest,
-        format: EnvironmentFormat,
-        default_label: Option<&str>,
-    ) -> Result<String> {
-        const METHOD: &str = "GetRenderedEnvironment";
-        let render_format = match format {
-            EnvironmentFormat::Yml | EnvironmentFormat::Yaml => pb::RenderFormat::Yaml,
-            EnvironmentFormat::Properties => pb::RenderFormat::Properties,
-        };
-        let message = pb::GetRenderedEnvironmentRequest {
-            selector: Some(selector(
-                request.application(),
-                request.profiles(),
-                request.label_ref().or(default_label),
-            )),
-            format: render_format as i32,
-            // Spring's YAML and properties endpoints resolve unless told not to. A proto3
-            // bool has no "unset", so when the request makes no choice, true is sent.
-            resolve_placeholders: request.resolve_placeholders_choice().unwrap_or(true),
-        };
-
-        let response = self
-            .client()
-            .await
-            .get_rendered_environment(self.request(message))
-            .await
-            .map_err(|status| self.status_error(METHOD, status))?
-            .into_inner();
-
-        Ok(response.content)
-    }
-
-    /// Calls `GetFile` and returns the file's raw bytes, as the HTTP resource endpoint
-    /// does.
-    pub(crate) async fn file(
-        &self,
-        request: &ResourceRequest,
-        default_label: Option<&str>,
-    ) -> Result<ConfigResource> {
-        const METHOD: &str = "GetFile";
-        let label = request.label_ref().or(default_label);
-        let message = pb::GetFileRequest {
-            selector: Some(selector(request.application(), request.profiles(), label)),
-            path: request.path().to_string(),
-            // Files come back as stored, like the HTTP client's
-            // application/octet-stream download.
-            resolve_placeholders: false,
-        };
-
-        let response = self
-            .client()
-            .await
-            .get_file(self.request(message))
-            .await
-            .map_err(|status| self.status_error(METHOD, status))?
-            .into_inner();
-
-        Ok(ConfigResource::new(
-            request.path().to_string(),
-            self.describe(
-                METHOD,
-                request.application(),
-                request.profiles(),
-                label,
-                Some(request.path()),
-            ),
-            non_empty(response.content_type),
-            response.content,
-        ))
-    }
-
-    /// Describes a call as
-    /// `{endpoint}/configserver.v1.ConfigService/{method} {application}/{profiles}[/{label}][/{path}]`.
+    /// Fetches the environment rendered as one YAML or Java properties document. Backs
+    /// `fetch_environment_as_text` and `fetch_environment_document`.
     ///
-    /// It stands in for the request URL: it becomes `ConfigResource::url` and the `url` in
-    /// parse errors.
-    pub(crate) fn describe(
+    /// The default returns `Status::unimplemented`.
+    fn fetch_rendered_environment(
         &self,
-        method: &str,
-        application: &str,
-        profiles: &[String],
-        label: Option<&str>,
-        path: Option<&str>,
-    ) -> String {
-        let mut description = format!(
-            "{}/configserver.v1.ConfigService/{method} {application}/{}",
-            self.target,
-            profiles.join(",")
-        );
-        if let Some(label) = label {
-            description.push('/');
-            description.push_str(label);
+        call: RenderedEnvironmentCall<'_>,
+    ) -> impl Future<Output = Result<String, Status>> + Send {
+        let _ = call;
+        std::future::ready(Err(Status::unimplemented(format!(
+            "{} does not render environments",
+            Self::SERVICE
+        ))))
+    }
+
+    /// Fetches one file as stored, without placeholder resolution. Backs `fetch_resource`
+    /// and the methods built on it.
+    ///
+    /// The default returns `Status::unimplemented`.
+    fn fetch_file(
+        &self,
+        call: FileCall<'_>,
+    ) -> impl Future<Output = Result<GrpcFile, Status>> + Send {
+        let _ = call;
+        std::future::ready(Err(Status::unimplemented(format!(
+            "{} does not serve files",
+            Self::SERVICE
+        ))))
+    }
+
+    /// Returns a machine-readable code for a failed call, which becomes
+    /// `Error::GrpcStatus::error_code`. It also runs for client-side failures such as an
+    /// unreachable server, where it normally finds nothing.
+    ///
+    /// The default returns the `reason` of a `google.rpc.ErrorInfo` in the status details,
+    /// if there is one with a non-empty reason. A service that sends its own detail
+    /// message can override this with [`status_detail`] and its generated type.
+    fn error_code(&self, status: &Status) -> Option<String> {
+        backend::error_info_reason(status)
+    }
+}
+
+/// The operation a call belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum GrpcOperation {
+    Environment,
+    RenderedEnvironment,
+    File,
+}
+
+type BoxFuture<'a, T> = std::pin::Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// An object-safe view of a [`GrpcContract`], so the client can hold any contract
+/// without a type parameter.
+pub(crate) trait ErasedContract: Send + Sync {
+    fn service(&self) -> &'static str;
+    fn method(&self, operation: GrpcOperation) -> &'static str;
+    fn error_code(&self, status: &Status) -> Option<String>;
+    fn fetch_environment<'a>(
+        &'a self,
+        call: EnvironmentCall<'a>,
+    ) -> BoxFuture<'a, Result<Environment, Status>>;
+    fn fetch_rendered_environment<'a>(
+        &'a self,
+        call: RenderedEnvironmentCall<'a>,
+    ) -> BoxFuture<'a, Result<String, Status>>;
+    fn fetch_file<'a>(&'a self, call: FileCall<'a>) -> BoxFuture<'a, Result<GrpcFile, Status>>;
+}
+
+impl<C: GrpcContract> ErasedContract for C {
+    fn service(&self) -> &'static str {
+        C::SERVICE
+    }
+
+    fn method(&self, operation: GrpcOperation) -> &'static str {
+        match operation {
+            GrpcOperation::Environment => C::ENVIRONMENT_METHOD,
+            GrpcOperation::RenderedEnvironment => C::RENDERED_ENVIRONMENT_METHOD,
+            GrpcOperation::File => C::FILE_METHOD,
         }
-        if let Some(path) = path {
-            description.push('/');
-            description.push_str(path);
+    }
+
+    fn error_code(&self, status: &Status) -> Option<String> {
+        GrpcContract::error_code(self, status)
+    }
+
+    fn fetch_environment<'a>(
+        &'a self,
+        call: EnvironmentCall<'a>,
+    ) -> BoxFuture<'a, Result<Environment, Status>> {
+        Box::pin(GrpcContract::fetch_environment(self, call))
+    }
+
+    fn fetch_rendered_environment<'a>(
+        &'a self,
+        call: RenderedEnvironmentCall<'a>,
+    ) -> BoxFuture<'a, Result<String, Status>> {
+        Box::pin(GrpcContract::fetch_rendered_environment(self, call))
+    }
+
+    fn fetch_file<'a>(&'a self, call: FileCall<'a>) -> BoxFuture<'a, Result<GrpcFile, Status>> {
+        Box::pin(GrpcContract::fetch_file(self, call))
+    }
+}
+
+/// The applications, profiles and label of a call, ready to put in a request message.
+///
+/// As in Spring's HTTP paths, a comma-separated application or profile becomes separate
+/// entries. Entries and the label are trimmed, blank entries are dropped, and the HTTP
+/// escape `(_)` becomes `/`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Selector {
+    applications: Vec<String>,
+    profiles: Vec<String>,
+    label: Option<String>,
+}
+
+impl Selector {
+    pub(crate) fn new(application: &str, profiles: &[String], label: Option<&str>) -> Self {
+        let split = |value: &str| -> Vec<String> {
+            value
+                .split(',')
+                .map(|part| part.trim().replace("(_)", "/"))
+                .filter(|part| !part.is_empty())
+                .collect()
+        };
+        Self {
+            applications: split(application),
+            profiles: profiles.iter().flat_map(|profile| split(profile)).collect(),
+            label: label
+                .map(|label| label.trim().replace("(_)", "/"))
+                .filter(|label| !label.is_empty()),
         }
-        description
     }
 
-    /// Returns a client on the shared channel. The channel is created on first use and
-    /// connects when the first request is sent.
-    async fn client(&self) -> ConfigServiceClient<Channel> {
-        let channel = self
-            .channel
-            .get_or_init(|| async {
-                self.endpoint
-                    .connect_with_connector_lazy(Connector::new(self.use_tls, self.tls))
-            })
-            .await
-            .clone();
-        ConfigServiceClient::new(channel).max_decoding_message_size(MAX_DECODING_MESSAGE_SIZE)
+    /// Application names in request order. Never empty.
+    pub fn applications(&self) -> &[String] {
+        &self.applications
     }
 
-    /// Wraps a message with the metadata and deadline that every call carries.
-    fn request<T>(&self, message: T) -> Request<T> {
-        let mut request = Request::new(message);
-        *request.metadata_mut() = self.metadata.clone();
-        // Sent as grpc-timeout so the server knows the deadline too.
-        request.set_timeout(self.deadline);
-        request
+    /// Profiles in request order. Never empty.
+    pub fn profiles(&self) -> &[String] {
+        &self.profiles
     }
 
-    /// Turns the status of a failed call into `Error::GrpcStatus`.
-    fn status_error(&self, method: &'static str, status: Status) -> Error {
-        Error::GrpcStatus {
-            endpoint: self.target.clone(),
-            method,
-            error_code: error_code(&status),
-            status: Box::new(status),
+    /// The request's label, else the client's default label. `None` means the server
+    /// should use its own default label.
+    pub fn label(&self) -> Option<&str> {
+        self.label.as_deref()
+    }
+}
+
+/// One call to [`GrpcContract::fetch_environment`].
+#[derive(Debug)]
+pub struct EnvironmentCall<'a> {
+    pub(crate) channel: GrpcChannel,
+    pub(crate) request: &'a EnvironmentRequest,
+    pub(crate) selector: Selector,
+}
+
+impl EnvironmentCall<'_> {
+    /// Returns the channel to build your generated client on. Clones are cheap and share
+    /// one connection.
+    pub fn channel(&self) -> GrpcChannel {
+        self.channel.clone()
+    }
+
+    /// Returns what to fetch.
+    pub fn selector(&self) -> &Selector {
+        &self.selector
+    }
+
+    /// Returns the request as the caller built it.
+    pub fn request(&self) -> &EnvironmentRequest {
+        self.request
+    }
+
+    /// Builds the [`Environment`] to return, filled in the way Spring's JSON endpoint
+    /// fills it, so a result over gRPC looks like one over HTTP: `name` is the requested
+    /// application, `profiles` holds the requested profiles as one comma-joined entry
+    /// (`["dev,aws"]`), and `label` is the selector's label.
+    ///
+    /// An empty `version` becomes `None`. `state` is kept as given, so an empty string
+    /// stays `Some("")`, as Spring sends it. Pass proto3 strings as they are.
+    pub fn environment(
+        &self,
+        version: impl Into<String>,
+        state: impl Into<String>,
+        property_sources: Vec<PropertySource>,
+    ) -> Environment {
+        Environment {
+            name: self.request.application().to_string(),
+            profiles: vec![self.request.profiles().join(",")],
+            label: self.selector.label.clone(),
+            version: non_empty(version.into()),
+            state: Some(state.into()),
+            property_sources,
         }
     }
 }
 
-/// Builds the selector. As in Spring's HTTP paths, a comma-separated application or
-/// profile becomes separate entries. Each entry and the label are trimmed, blank entries
-/// are dropped, and `(_)` becomes `/` in the entries and the label.
-fn selector(
-    application: &str,
-    profiles: &[String],
-    label: Option<&str>,
-) -> pb::EnvironmentSelector {
-    let split = |value: &str| -> Vec<String> {
-        value
-            .split(',')
-            .map(|part| part.trim().replace("(_)", "/"))
-            .filter(|part| !part.is_empty())
-            .collect()
-    };
+/// One call to [`GrpcContract::fetch_rendered_environment`].
+#[derive(Debug)]
+pub struct RenderedEnvironmentCall<'a> {
+    pub(crate) channel: GrpcChannel,
+    pub(crate) request: &'a EnvironmentRequest,
+    pub(crate) selector: Selector,
+    pub(crate) format: EnvironmentFormat,
+}
 
-    pb::EnvironmentSelector {
-        applications: split(application),
-        profiles: profiles.iter().flat_map(|profile| split(profile)).collect(),
-        label: label
-            .map(|label| label.trim().replace("(_)", "/"))
-            .unwrap_or_default(),
+impl RenderedEnvironmentCall<'_> {
+    /// Returns the channel to build your generated client on; see
+    /// [`EnvironmentCall::channel`].
+    pub fn channel(&self) -> GrpcChannel {
+        self.channel.clone()
+    }
+
+    /// Returns what to fetch.
+    pub fn selector(&self) -> &Selector {
+        &self.selector
+    }
+
+    /// Returns the request as the caller built it.
+    pub fn request(&self) -> &EnvironmentRequest {
+        self.request
+    }
+
+    /// Returns the requested format. `Yml` and `Yaml` both mean YAML.
+    pub fn format(&self) -> EnvironmentFormat {
+        self.format
+    }
+
+    /// Returns the caller's placeholder choice from
+    /// [`EnvironmentRequest::resolve_placeholders`], or `None` when it made none. Spring
+    /// resolves placeholders in rendered documents by default, so a boolean request field
+    /// should get `resolve_placeholders().unwrap_or(true)`.
+    pub fn resolve_placeholders(&self) -> Option<bool> {
+        self.request.resolve_placeholders_choice()
     }
 }
 
-fn property_source(source: pb::PropertySource) -> PropertySource {
-    PropertySource {
-        name: source.name,
-        source: source
-            .properties
-            .into_iter()
-            .map(|property| (property.key, property_value(property.value)))
-            .collect(),
+/// One call to [`GrpcContract::fetch_file`]. Ask the server for the file as stored,
+/// without placeholder resolution, as the HTTP transport does.
+#[derive(Debug)]
+pub struct FileCall<'a> {
+    pub(crate) channel: GrpcChannel,
+    pub(crate) request: &'a ResourceRequest,
+    pub(crate) selector: Selector,
+}
+
+impl FileCall<'_> {
+    /// Returns the channel to build your generated client on; see
+    /// [`EnvironmentCall::channel`].
+    pub fn channel(&self) -> GrpcChannel {
+        self.channel.clone()
+    }
+
+    /// Returns the application, profiles and label to read the file for.
+    pub fn selector(&self) -> &Selector {
+        &self.selector
+    }
+
+    /// Returns the request as the caller built it.
+    pub fn request(&self) -> &ResourceRequest {
+        self.request
+    }
+
+    /// Returns the file path, with `/` separators and no leading or trailing slash.
+    pub fn path(&self) -> &str {
+        self.request.path()
     }
 }
 
-/// Converts a typed value to JSON. A value the server did not set becomes `null`.
-fn property_value(value: Option<pb::property::Value>) -> Value {
-    use pb::property::Value as Typed;
+/// A file returned by [`GrpcContract::fetch_file`]. The client turns it into a
+/// [`ConfigResource`](crate::ConfigResource) with the requested path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GrpcFile {
+    pub(crate) content: Vec<u8>,
+    pub(crate) content_type: Option<String>,
+}
 
-    match value {
-        Some(Typed::StringValue(text)) => Value::String(text),
-        Some(Typed::IntValue(number)) => Value::from(number),
-        // JSON numbers cannot be NaN or infinite; those become "NaN", "inf" or "-inf".
-        Some(Typed::DoubleValue(number)) => Number::from_f64(number)
-            .map(Value::Number)
-            .unwrap_or_else(|| Value::String(number.to_string())),
-        Some(Typed::BoolValue(flag)) => Value::Bool(flag),
-        // Values that do not fit in u64, negative ones included, stay a string rather
-        // than lose precision.
-        Some(Typed::BigIntegerValue(digits)) => digits
-            .parse::<u64>()
-            .map(Value::from)
-            .unwrap_or(Value::String(digits)),
-        None => Value::Null,
+impl GrpcFile {
+    /// Creates a file with these bytes and no content type.
+    pub fn new(content: impl Into<Vec<u8>>) -> Self {
+        Self {
+            content: content.into(),
+            content_type: None,
+        }
     }
+
+    /// Sets the content type the server reported. A blank value means none.
+    pub fn with_content_type(mut self, content_type: impl Into<String>) -> Self {
+        self.content_type = non_empty(content_type.into().trim().to_string());
+        self
+    }
+}
+
+/// Returns the encoded bytes of the first detail message called `message_name`, such as
+/// `example.config.v1.Failure`, in the `google.rpc.Status` details
+/// (`grpc-status-details-bin`) of `status`. Decode them with your generated type.
+///
+/// A detail matches when its type URL is `message_name` or ends in `/` followed by
+/// `message_name`, whatever comes before the slash.
+pub fn status_detail(status: &Status, message_name: &str) -> Option<Vec<u8>> {
+    backend::status_detail(status, message_name)
 }
 
 fn non_empty(value: String) -> Option<String> {
     if value.is_empty() { None } else { Some(value) }
-}
-
-/// `google.rpc.Status`, the payload of `grpc-status-details-bin`.
-#[derive(Clone, PartialEq, Message)]
-struct RpcStatus {
-    #[prost(int32, tag = "1")]
-    code: i32,
-    #[prost(string, tag = "2")]
-    message: String,
-    #[prost(message, repeated, tag = "3")]
-    details: Vec<Any>,
-}
-
-/// `google.protobuf.Any`.
-#[derive(Clone, PartialEq, Message)]
-struct Any {
-    #[prost(string, tag = "1")]
-    type_url: String,
-    #[prost(bytes = "vec", tag = "2")]
-    value: Vec<u8>,
-}
-
-/// Returns the `code` of the `configserver.v1.ErrorDetail` in the status details, if the
-/// server sent a non-empty one.
-fn error_code(status: &Status) -> Option<String> {
-    if status.details().is_empty() {
-        return None;
-    }
-
-    RpcStatus::decode(status.details())
-        .ok()?
-        .details
-        .into_iter()
-        .find(|any| any.type_url.ends_with(ERROR_DETAIL_TYPE_SUFFIX))
-        .and_then(|any| pb::ErrorDetail::decode(any.value.as_slice()).ok())
-        .map(|detail| detail.code)
-        .filter(|code| !code.is_empty())
 }

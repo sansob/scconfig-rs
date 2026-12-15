@@ -3,6 +3,60 @@
 All notable changes to this project are documented in this file.
 The project follows [Semantic Versioning](https://semver.org/).
 
+## [2.0.0] - 2026-12-16
+
+The gRPC transport no longer ships a contract of its own. You describe your service by
+implementing `scconfig_rs::grpc::GrpcContract` with the client tonic generates from your
+proto, and the crate keeps handling the connection. The crate contains no `.proto` file
+and no generated code.
+
+Nothing changed for HTTP users: with default features the public API is the same as
+1.0.1 (`cargo semver-checks` passes as a minor release). Everything below concerns the
+`grpc` feature.
+
+### Breaking (`grpc` feature)
+
+- The built-in contract and its generated code are gone. Write a contract for your
+  service and select it with `SpringConfigClientBuilder::grpc(contract)`, or attach it
+  with `BootstrapConfig::grpc_contract(contract)`.
+- Selecting gRPC without a contract (`transport(Transport::Grpc)` or
+  `SPRING_CONFIG_TRANSPORT=grpc` alone) now fails with the new
+  `Error::MissingGrpcContract`.
+- `Error::GrpcStatus` is `#[non_exhaustive]`. Its `method` is the contract's method
+  constant and its `error_code` comes from `GrpcContract::error_code`, which by default
+  reads `google.rpc.ErrorInfo`.
+- A call that runs past the client's deadline is reported as `DeadlineExceeded`, the
+  gRPC code for it, instead of tonic's `Cancelled`.
+- The `grpc` example is removed; the README has a contract template.
+
+### Added
+
+- `scconfig_rs::grpc` module: `GrpcContract`, the call types `EnvironmentCall`,
+  `RenderedEnvironmentCall` and `FileCall`, `Selector`, `GrpcFile`, `GrpcChannel`,
+  `status_detail` and `MAX_DECODING_MESSAGE_SIZE`.
+- `SpringConfigClientBuilder::grpc` and `BootstrapConfig::grpc_contract`.
+- `EnvironmentCall::environment` fills an `Environment` the way Spring's JSON endpoint
+  does, so a result over gRPC looks like one over HTTP.
+
+### Unchanged
+
+- TLS with the bundled Mozilla roots and the `danger_*` switches, credentials and
+  headers as metadata, the user agent, `timeout` as the call deadline (30 seconds when
+  unset) and `connect_timeout`, building outside a Tokio runtime, the endpoint rules, and
+  `Unavailable` for a server that cannot be reached.
+- Minimum supported Rust version 1.85, with and without `grpc`.
+
+### Migrating from 1.x
+
+1. Generate a client for your service's proto (`tonic-prost-build` in `build.rs`, or a
+   crate that already contains the generated code).
+2. Implement `GrpcContract` for it: `SERVICE`, `fetch_environment`, and, if your service
+   has them, `fetch_rendered_environment` and `fetch_file`.
+3. Replace `.transport(Transport::Grpc)` with `.grpc(MyContract)`, and call
+   `.grpc_contract(MyContract)` on `BootstrapConfig`.
+4. If you match on `Error::GrpcStatus`, use `..` in the pattern, and expect the method
+   names you set in the contract.
+
 ## [1.0.1] - 2026-12-15
 
 Documentation only. The code and the gRPC wire contract are unchanged.
@@ -31,8 +85,8 @@ are the fixes listed below.
 
 ### Added
 
-- Optional gRPC transport (`grpc` cargo feature) for config servers that implement
-  `configserver.v1.ConfigService`; the contract ships in `proto/`. Select it with
+- Optional gRPC transport (`grpc` cargo feature) with a built-in gRPC contract (replaced
+  in 2.0.0 by contracts you write). Select it with
   `SpringConfigClientBuilder::transport(Transport::Grpc)`. Every fetch method keeps its
   signature and returns the same types as over HTTP.
 - `Transport` enum and `SpringConfigClient::transport()`.

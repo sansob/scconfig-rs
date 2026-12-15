@@ -1,6 +1,6 @@
 [package]
 name = "scconfig-rs"
-version = "1.0.1"
+version = "2.0.0"
 edition = "2024"
 rust-version = "1.85"
 license = "MIT"
@@ -8,6 +8,8 @@ description = "Async Rust client for Spring Cloud Config Server"
 readme = "README.md"
 repository = "https://github.com/sansob/scconfig-rs"
 documentation = "https://docs.rs/scconfig-rs"
+# The tests carry a test-only proto and generated code; the published crate has none.
+exclude = ["tests/proto/", "tests/support/", "tests/grpc.rs", "tests/grpc_codegen.rs"]
 keywords = ["spring", "config", "cloud", "client", "grpc"]
 categories = ["config", "web-programming::http-client"]
 
@@ -28,12 +30,11 @@ prost = { version = "0.14", optional = true }
 rustls = { version = "0.23.37", default-features = false, features = ["aws_lc_rs", "std", "tls12"], optional = true }
 tokio = { version = "1.48", features = ["net", "sync"], optional = true }
 tonic = { version = "0.14", default-features = false, features = ["codegen", "transport"], optional = true }
-tonic-prost = { version = "0.14", optional = true }
 tower-service = { version = "0.3", optional = true }
 
 [features]
 default = []
-## Connect to a config server over gRPC (`configserver.v1.ConfigService`).
+## gRPC transport through a contract you implement (`scconfig_rs::grpc::GrpcContract`).
 grpc = [
     "dep:base64",
     "dep:hyper-rustls",
@@ -42,17 +43,12 @@ grpc = [
     "dep:rustls",
     "dep:tokio",
     "dep:tonic",
-    "dep:tonic-prost",
     "dep:tower-service",
 ]
 
 [package.metadata.docs.rs]
 all-features = true
 rustdoc-args = ["--cfg", "docsrs"]
-
-[[example]]
-name = "grpc"
-required-features = ["grpc"]
 
 [dev-dependencies]
 temp-env = "0.3.6"
@@ -62,4 +58,5 @@ wiremock = "0.6.5"
 protox = "0.10"
 rcgen = "0.14"
 tonic = { version = "0.14", features = ["tls-aws-lc"] }
+tonic-prost = "0.14"
 tonic-prost-build = "0.14"

@@ -13,8 +13,8 @@ use crate::{
 /// sources.
 ///
 /// Over HTTP this is Spring's JSON from `GET /{application}/{profile}[/{label}]`. Over gRPC
-/// the client builds it from the `GetEnvironment` response and fills `name`, `profiles`,
-/// and `label` from the request, the way Spring echoes them.
+/// the contract builds it from its reply, normally with `EnvironmentCall::environment`,
+/// which fills `name`, `profiles` and `label` from the request the way Spring echoes them.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Environment {
     /// Application name as the server reports it. Over gRPC it is the application from
@@ -120,10 +120,8 @@ pub struct PropertySource {
     pub name: String,
     /// Properties of this source, keyed by flat names such as `server.port` or `hosts[0]`.
     ///
-    /// Over HTTP the values are the JSON the server sent. Over gRPC typed values become
-    /// JSON numbers, booleans or strings: a `big_integer_value` stays a string unless it
-    /// fits in `u64`, a non-finite double becomes a string, and a property with no value
-    /// becomes `null`.
+    /// Over HTTP the values are the JSON the server sent. Over gRPC the contract builds
+    /// them from its reply, usually as JSON strings, numbers, booleans or `null`.
     #[serde(default)]
     pub source: BTreeMap<String, Value>,
 }

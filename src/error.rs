@@ -8,7 +8,8 @@ pub type Result<T> = std::result::Result<T, Error>;
 
 /// Errors returned by this crate.
 ///
-/// `InvalidGrpcEndpoint` and `GrpcStatus` exist only with the `grpc` cargo feature. Cargo
+/// `InvalidGrpcEndpoint`, `MissingGrpcContract` and `GrpcStatus` exist only with the
+/// `grpc` cargo feature. Cargo
 /// turns a feature on for the whole build when any crate in the build asks for it, so a
 /// `match` that names every variant can stop compiling when some other crate enables
 /// `grpc`. Use a wildcard arm for the variants you do not handle.
@@ -221,14 +222,29 @@ pub enum Error {
         reason: &'static str,
     },
 
+    /// The gRPC transport was selected without a contract.
+    ///
+    /// [`build`](crate::SpringConfigClientBuilder::build) and
+    /// [`BootstrapConfig::build_client`](crate::BootstrapConfig::build_client) return this
+    /// when the transport is gRPC, for example from `SPRING_CONFIG_TRANSPORT=grpc`, and no
+    /// contract was given with `SpringConfigClientBuilder::grpc` or
+    /// `BootstrapConfig::grpc_contract`. Only exists with the `grpc` cargo feature.
+    #[cfg(feature = "grpc")]
+    #[error("the gRPC transport needs a contract; pass one to `grpc` or `grpc_contract`")]
+    MissingGrpcContract,
+
     /// A gRPC call failed.
     ///
     /// This covers a non-OK status sent by the server and failures on the client side,
     /// which tonic also reports as a status: an unreachable server or a failed TLS
-    /// handshake gives `Unavailable`, the client ends a call that runs past its deadline
-    /// (the builder's `timeout`, 30 seconds by default) with `Cancelled`, and a response
-    /// larger than 64 MiB gives `OutOfRange`. Only exists with the `grpc` cargo feature.
+    /// handshake gives `Unavailable`, a call that runs past its deadline (the builder's
+    /// `timeout`, 30 seconds by default) gives `DeadlineExceeded`, and a reply
+    /// larger than the generated client accepts gives `OutOfRange` (see
+    /// `grpc::MAX_DECODING_MESSAGE_SIZE`). Only exists with the `grpc` cargo feature.
+    ///
+    /// The variant is `#[non_exhaustive]`: match it with `..` so fields can be added later.
     #[cfg(feature = "grpc")]
+    #[non_exhaustive]
     #[error(
         "gRPC call {method} to {endpoint} failed with {code:?}: {message}",
         code = .status.code(),
@@ -237,10 +253,11 @@ pub enum Error {
     GrpcStatus {
         /// The endpoint the call went to, such as `http://localhost:9090`.
         endpoint: String,
-        /// The `configserver.v1.ConfigService` method that was called.
+        /// The contract's name for the operation that failed: its `ENVIRONMENT_METHOD`,
+        /// `RENDERED_ENVIRONMENT_METHOD` or `FILE_METHOD` constant.
         method: &'static str,
-        /// The `code` of the `configserver.v1.ErrorDetail` the server put in the status
-        /// details, such as `CFG-LABEL-NOT-FOUND`, or `None` if the status has none.
+        /// The machine-readable code from the contract's `error_code`, which by default
+        /// reads `google.rpc.ErrorInfo`, or `None`.
         error_code: Option<String>,
         /// The gRPC status, with its code and message.
         #[source]

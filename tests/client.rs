@@ -143,7 +143,7 @@ async fn uses_default_label_query_parameter_for_plain_text_when_label_is_missing
     let server = MockServer::start().await;
 
     Mock::given(method("GET"))
-        .and(path("/inventory-service/dev/nginx.conf"))
+        .and(path("/inventory-service/dev/server.conf"))
         .and(query_param("useDefaultLabel", "true"))
         .and(header("accept", "application/octet-stream"))
         .respond_with(
@@ -158,7 +158,7 @@ async fn uses_default_label_query_parameter_for_plain_text_when_label_is_missing
         .unwrap()
         .build()
         .unwrap();
-    let request = ResourceRequest::new("inventory-service", ["dev"], "nginx.conf").unwrap();
+    let request = ResourceRequest::new("inventory-service", ["dev"], "server.conf").unwrap();
 
     let resource = client.fetch_resource(&request).await.unwrap();
     assert_eq!(resource.text().unwrap(), "server_name example.com;");

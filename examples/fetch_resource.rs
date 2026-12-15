@@ -1,4 +1,4 @@
-//! Downloads `nginx.conf` for `inventory-service` (profile `dev`, label `main`) from a
+//! Downloads `server.conf` for `inventory-service` (profile `dev`, label `main`) from a
 //! Spring Cloud Config Server on `localhost:8888` and prints it. A binary file is
 //! reported by its size, and a JSON, YAML, TOML or properties file by its parsed format.
 //!
@@ -13,7 +13,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .default_label("main")
         .build()?;
 
-    let request = ResourceRequest::new("inventory-service", ["dev"], "nginx.conf")?;
+    let request = ResourceRequest::new("inventory-service", ["dev"], "server.conf")?;
     let resource = client.fetch_resource(&request).await?;
 
     match resource.parse()? {

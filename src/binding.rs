@@ -5,15 +5,27 @@ use serde_json::{Map, Number, Value};
 
 use crate::{Error, Result};
 
-/// Controls how string scalars are converted before typed deserialization.
+/// Controls how string values are converted before typed deserialization.
 ///
-/// `Smart` is useful when configuration originates from Java properties or other
-/// string-only sources and should still bind into numeric or boolean Rust fields.
+/// The default is `Smart`. The `deserialize` methods, [`fetch_typed`], and
+/// [`fetch_resource_typed`] use `Smart`; the `deserialize_strict` methods use `None`.
+///
+/// `Smart` lets values from Java properties and other string-only sources bind to
+/// numeric and boolean fields. It converts every string that looks like a number or a
+/// boolean, including quoted strings in JSON and YAML, so `version=2` in a properties
+/// file, or `version: "2"` in YAML, fails to bind to a `version: String` field with
+/// [`Error::Bind`]. Use `None` for such types.
+///
+/// [`fetch_typed`]: crate::SpringConfigClient::fetch_typed
+/// [`fetch_resource_typed`]: crate::SpringConfigClient::fetch_resource_typed
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum ScalarCoercion {
-    /// Preserve all string values as strings.
+    /// Keeps every string as a string.
     None,
-    /// Convert obvious scalar strings such as `"true"` or `"8080"` into native values.
+    /// Converts `"true"` and `"false"` (any case) to booleans, integers without a `+` sign
+    /// or leading zeros to integers, and decimals or exponents such as `"1.5"` or `"2e3"`
+    /// to floats when they fit in an `f64`. Anything else stays a string, including
+    /// integers outside the `i64` and `u64` ranges.
     #[default]
     Smart,
 }

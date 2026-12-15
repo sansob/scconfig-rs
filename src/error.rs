@@ -6,10 +6,18 @@ use thiserror::Error;
 /// Result type used by this crate.
 pub type Result<T> = std::result::Result<T, Error>;
 
-/// Error type returned by the Spring Cloud Config client.
+/// Errors returned by this crate.
+///
+/// `InvalidGrpcEndpoint` and `GrpcStatus` exist only with the `grpc` cargo feature. Cargo
+/// turns a feature on for the whole build when any crate in the build asks for it, so a
+/// `match` that names every variant can stop compiling when some other crate enables
+/// `grpc`. Use a wildcard arm for the variants you do not handle.
 #[derive(Debug, Error)]
 pub enum Error {
     /// The base URL could not be parsed.
+    ///
+    /// Over HTTP, a URL that parses but cannot take a path, such as
+    /// `mailto:admin@example.org`, is also reported this way when a request is made.
     #[error("base URL is invalid: {0}")]
     InvalidBaseUrl(String),
 
@@ -17,131 +25,193 @@ pub enum Error {
     #[error("base URL must not contain a query string or fragment: {0}")]
     InvalidBaseUrlShape(String),
 
-    /// The application name is empty.
+    /// The application name is empty or blank.
     #[error("application name cannot be empty")]
     EmptyApplication,
 
-    /// No profiles were supplied.
+    /// No profiles were given, or every profile was blank.
     #[error("at least one profile must be provided")]
     EmptyProfiles,
 
-    /// The resource path is empty.
+    /// The resource path is blank once slashes and backslashes at either end are removed.
     #[error("resource path cannot be empty")]
     EmptyResourcePath,
 
-    /// A required environment variable is missing.
+    /// A required bootstrap setting is missing or blank.
+    ///
+    /// [`BootstrapConfig::from_env`](crate::BootstrapConfig::from_env) returns this when a
+    /// required variable is unset or blank.
+    /// [`BootstrapConfig::new`](crate::BootstrapConfig::new) returns it when the server URL
+    /// or the application name is blank, naming the variable that would supply it.
     #[error("environment variable `{name}` is required")]
     MissingEnvironmentVariable {
         /// The environment variable name.
         name: &'static str,
     },
 
-    /// An environment variable has an invalid value.
+    /// An environment variable read by
+    /// [`BootstrapConfig::from_env`](crate::BootstrapConfig::from_env) has a value it
+    /// cannot use.
+    ///
+    /// This includes `SPRING_CONFIG_TRANSPORT=grpc` when the `grpc` cargo feature is off.
     #[error("environment variable `{name}` is invalid: {reason} (value: {value})")]
     InvalidEnvironmentVariable {
         /// The environment variable name.
         name: &'static str,
-        /// A short reason.
+        /// Why the value was rejected.
         reason: &'static str,
-        /// The provided value.
+        /// The value that was read, with surrounding whitespace removed.
         value: String,
     },
 
-    /// The bootstrap configuration is internally inconsistent.
+    /// The bootstrap settings are incomplete or conflict.
+    ///
+    /// [`BootstrapConfig::new`](crate::BootstrapConfig::new) returns this when every
+    /// profile is blank or none is given, and
+    /// [`BootstrapConfig::from_env`](crate::BootstrapConfig::from_env) when a bearer token
+    /// is set together with a user name or password.
     #[error("bootstrap configuration is invalid: {0}")]
     InvalidBootstrapConfiguration(String),
 
-    /// A custom HTTP header name is invalid.
+    /// A header name passed to
+    /// [`SpringConfigClientBuilder::header`](crate::SpringConfigClientBuilder::header) is
+    /// not a valid HTTP header name.
+    ///
+    /// The check is the same for both transports.
     #[error("header name is invalid: {0}")]
     InvalidHeaderName(String),
 
-    /// A custom HTTP header value is invalid.
+    /// A header value is invalid.
+    ///
+    /// [`SpringConfigClientBuilder::header`](crate::SpringConfigClientBuilder::header)
+    /// returns this with either transport. With the gRPC transport,
+    /// [`build`](crate::SpringConfigClientBuilder::build) also returns it when the user
+    /// agent or the bearer token cannot be sent as gRPC metadata. Over HTTP, `build`
+    /// reports an invalid user agent as [`Error::Transport`], and an invalid bearer token
+    /// makes each fetch fail with [`Error::Transport`].
     #[error("header value is invalid for `{name}`: {value}")]
     InvalidHeaderValue {
         /// The header name.
         name: String,
-        /// The header value.
+        /// The rejected value, or `<redacted>` for a bearer token.
         value: String,
     },
 
-    /// The HTTP request failed before a valid response was received.
+    /// The HTTP client could not be created, or an HTTP request failed before the response
+    /// was fully read.
+    ///
+    /// For requests, this covers connection, TLS and timeout errors, errors while reading
+    /// the body, and requests that cannot be built, such as one whose bearer token is not a
+    /// valid header value. [`build`](crate::SpringConfigClientBuilder::build) returns it
+    /// when the HTTP client cannot be created, for example because the user agent is not a
+    /// valid header value. HTTP transport only: gRPC calls fail with `Error::GrpcStatus`.
     #[error("request to {url} failed: {source}")]
     Transport {
-        /// The target URL.
+        /// The request URL, or the base URL when the HTTP client could not be created.
         url: String,
-        /// The transport error.
+        /// The error from `reqwest`.
         #[source]
         source: reqwest::Error,
     },
 
-    /// The Config Server returned a non-success HTTP status.
+    /// The config server returned a non-success HTTP status.
+    ///
+    /// HTTP transport only: a gRPC server reports failures as `Error::GrpcStatus`.
     #[error("config server returned {status} for {url}: {body}")]
     HttpStatus {
         /// The HTTP status code.
         status: StatusCode,
-        /// The target URL.
+        /// The request URL.
         url: String,
-        /// The response body, when available.
+        /// The response body, or an empty string if it could not be read.
         body: String,
     },
 
-    /// The response body could not be parsed as JSON.
+    /// JSON content could not be parsed.
+    ///
+    /// Returned when the HTTP `Environment` response is not valid JSON or does not have
+    /// the shape of an `Environment`, and for JSON resources fetched over either transport.
     #[error("response from {url} is not valid JSON: {source}")]
     Json {
-        /// The target URL.
+        /// Where the content came from: the request URL over HTTP, or a description of the
+        /// call over gRPC.
         url: String,
         /// The parse error.
         #[source]
         source: serde_json::Error,
     },
 
-    /// The response body could not be parsed as YAML.
+    /// YAML content could not be parsed.
+    ///
+    /// Returned for YAML from
+    /// [`fetch_environment_document`](crate::SpringConfigClient::fetch_environment_document)
+    /// and for YAML resources, over either transport.
     #[error("response from {url} is not valid YAML: {source}")]
     Yaml {
-        /// The target URL.
+        /// Where the content came from: the request URL over HTTP, or a description of the
+        /// call over gRPC.
         url: String,
         /// The parse error.
         #[source]
         source: serde_yaml::Error,
     },
 
-    /// The response body could not be parsed as TOML.
+    /// A TOML resource could not be parsed.
     #[error("response from {url} is not valid TOML: {source}")]
     Toml {
-        /// The target URL.
+        /// Where the content came from: the request URL over HTTP, or a description of the
+        /// call over gRPC.
         url: String,
         /// The parse error.
         #[source]
         source: toml::de::Error,
     },
 
-    /// The response body could not be parsed as Java properties.
+    /// Java properties text could not be parsed.
+    ///
+    /// The parser rejects only a malformed `\uXXXX` escape or one that names a UTF-16
+    /// surrogate. Returned for properties from
+    /// [`fetch_environment_document`](crate::SpringConfigClient::fetch_environment_document),
+    /// for properties resources, and by
+    /// [`PropertiesDocument::parse`](crate::PropertiesDocument::parse).
     #[error("response from {origin} is not valid Java properties: {reason}")]
     Properties {
-        /// The origin being parsed.
+        /// Where the text came from: the request URL over HTTP, a description of the call
+        /// over gRPC, or the `origin` passed to `PropertiesDocument::parse`.
         origin: String,
-        /// A human-readable reason.
+        /// What is wrong, starting with the line number, such as `line 3: ...`.
         reason: String,
     },
 
-    /// The response body was expected to be UTF-8 text but was not valid UTF-8.
+    /// Content that should be text is not valid UTF-8.
+    ///
+    /// Returned for HTTP response bodies read as text, and for resources read with
+    /// [`ConfigResource::text`](crate::ConfigResource::text) or parsed when the file
+    /// extension or content type names a text format, over either transport.
     #[error("response from {url} is not valid UTF-8: {source}")]
     Utf8 {
-        /// The target URL.
+        /// Where the content came from: the request URL over HTTP, or a description of the
+        /// call over gRPC.
         url: String,
         /// The UTF-8 decode error.
         #[source]
         source: FromUtf8Error,
     },
 
-    /// Typed deserialization is not supported for the requested document kind.
+    /// The document is plain text or binary, so it cannot be converted to a value or
+    /// deserialized into a Rust type.
     #[error("typed deserialization is not supported for {format}")]
     UnsupportedBindingFormat {
-        /// The format name.
+        /// `text` or `binary`.
         format: &'static str,
     },
 
     /// The base URL cannot be used as a gRPC endpoint.
+    ///
+    /// [`build`](crate::SpringConfigClientBuilder::build) returns this with the gRPC
+    /// transport when the scheme is not `http` or `https`, the URL has a path other than
+    /// `/`, it contains a user name or password, or its host cannot be used in a URI. Only
+    /// exists with the `grpc` cargo feature.
     #[cfg(feature = "grpc")]
     #[error("gRPC endpoint {endpoint} is invalid: {reason}")]
     InvalidGrpcEndpoint {
@@ -151,8 +221,13 @@ pub enum Error {
         reason: &'static str,
     },
 
-    /// A gRPC call failed: the server returned a non-OK status, or the connection
-    /// failed (reported as `Unavailable`).
+    /// A gRPC call failed.
+    ///
+    /// This covers a non-OK status sent by the server and failures on the client side,
+    /// which tonic also reports as a status: an unreachable server or a failed TLS
+    /// handshake gives `Unavailable`, the client ends a call that runs past its deadline
+    /// (the builder's `timeout`, 30 seconds by default) with `Cancelled`, and a response
+    /// larger than 64 MiB gives `OutOfRange`. Only exists with the `grpc` cargo feature.
     #[cfg(feature = "grpc")]
     #[error(
         "gRPC call {method} to {endpoint} failed with {code:?}: {message}",
@@ -160,22 +235,22 @@ pub enum Error {
         message = .status.message()
     )]
     GrpcStatus {
-        /// The gRPC endpoint.
+        /// The endpoint the call went to, such as `http://localhost:9090`.
         endpoint: String,
         /// The `configserver.v1.ConfigService` method that was called.
         method: &'static str,
-        /// The machine-readable reason from the server's error details, such as
-        /// `CFG-LABEL-NOT-FOUND`, when it sent one.
+        /// The `code` of the `configserver.v1.ErrorDetail` the server put in the status
+        /// details, such as `CFG-LABEL-NOT-FOUND`, or `None` if the status has none.
         error_code: Option<String>,
-        /// The gRPC status.
+        /// The gRPC status, with its code and message.
         #[source]
         status: Box<tonic::Status>,
     },
 
-    /// The configuration payload could not be bound into the requested Rust type.
+    /// The configuration could not be deserialized into the requested Rust type.
     #[error("failed to bind configuration from {origin}: {source}")]
     Bind {
-        /// A short description of the binding source.
+        /// What was being deserialized, such as `YAML document`.
         origin: String,
         /// The Serde error.
         #[source]

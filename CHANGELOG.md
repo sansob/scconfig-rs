@@ -3,6 +3,24 @@
 All notable changes to this project are documented in this file.
 The project follows [Semantic Versioning](https://semver.org/).
 
+## [1.0.1] - 2026-12-15
+
+Documentation only. The code and the gRPC wire contract are unchanged.
+
+### Documentation
+
+- Reviewed the README, every public doc comment, the proto comments and the examples
+  against the code, and rewrote them in plainer language.
+- Each builder setting and fetch method now says what it does over gRPC where that
+  differs from HTTP: base URL rules, timeouts and deadlines, credentials and headers as
+  metadata, labels, placeholder resolution and errors.
+- Fixed statements that only held for HTTP or no longer matched the code, such as the
+  base URL prefix, the resource path when no label is set, and how text, binary and
+  unknown file formats are detected.
+- README: install with `scconfig-rs = "1"`, a table of the bootstrap environment
+  variables, a client method to HTTP endpoint and RPC table, and what the bundled root
+  certificates and the `danger_*` switches mean.
+
 ## [1.0.0] - 2026-12-15
 
 Code written for 0.1.x compiles unchanged on 1.0.0 (checked with

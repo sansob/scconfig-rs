@@ -4,7 +4,8 @@
 #![warn(missing_docs)]
 
 mod binding;
-/// Bootstrap helpers for loading Spring Cloud Config settings from environment variables.
+/// Startup helper that reads config server settings from `SPRING_*` environment variables
+/// and fetches the configuration.
 pub mod bootstrap;
 mod client;
 mod document;

@@ -2,6 +2,8 @@ use std::collections::BTreeMap;
 
 use crate::{Error, Result};
 
+/// Parses Java properties text into a map. When a key appears twice, the last value wins.
+/// `origin` is only used in error messages.
 pub(crate) fn parse(input: &str, origin: &str) -> Result<BTreeMap<String, String>> {
     let mut properties = BTreeMap::new();
 

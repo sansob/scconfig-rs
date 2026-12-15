@@ -81,12 +81,15 @@ impl Service<Uri> for Connector {
     }
 }
 
+/// Changes the scheme to `https`, which makes hyper-rustls open a TLS connection.
 fn with_https_scheme(uri: Uri) -> Result<Uri, BoxError> {
     let mut parts = uri.into_parts();
     parts.scheme = Some(Scheme::HTTPS);
     Ok(Uri::from_parts(parts)?)
 }
 
+/// Builds the rustls configuration. `accept_invalid_certs` takes precedence over
+/// `accept_invalid_hostnames`.
 fn client_config(tls: TlsSettings) -> ClientConfig {
     let provider = Arc::new(aws_lc_rs::default_provider());
     let builder = ClientConfig::builder_with_provider(provider.clone())
@@ -94,8 +97,8 @@ fn client_config(tls: TlsSettings) -> ClientConfig {
         .expect("the aws-lc-rs provider supports the default TLS versions");
 
     let roots = Arc::new(bundled_roots());
-    // ALPN is left empty: `enable_http2` on the connector offers `h2`, the only
-    // protocol that can carry gRPC.
+    // Leave ALPN empty: hyper-rustls's `with_tls_config` panics if it is already set,
+    // and `enable_http2` sets it to `h2`, the only protocol gRPC runs on.
     if tls.accept_invalid_certs {
         builder
             .dangerous()
@@ -114,7 +117,8 @@ fn client_config(tls: TlsSettings) -> ClientConfig {
     }
 }
 
-/// The Mozilla root certificates bundled with the crate, as the HTTP client uses.
+/// Builds a root store from the bundled Mozilla root certificates, the same set the
+/// HTTP client trusts.
 fn bundled_roots() -> RootCertStore {
     let mut roots = RootCertStore::empty();
     roots.add_parsable_certificates(webpki_root_certs::TLS_SERVER_ROOT_CERTS.iter().cloned());

@@ -1,4 +1,10 @@
-//! Loads typed configuration over gRPC.
+//! Loads typed configuration over gRPC and prints `server.port`.
+//!
+//! Needs a server that implements `configserver.v1.ConfigService` (see `proto/`) on
+//! `localhost:9090`, without TLS. The example asks for `inventory-service`, profile
+//! `dev`, label `main`. If the call fails with a gRPC status, including an unreachable
+//! server (`Unavailable`), it prints the status code, the server's error code and the
+//! message instead of failing.
 //!
 //! ```text
 //! cargo run --example grpc --features grpc

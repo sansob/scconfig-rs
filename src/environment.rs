@@ -9,21 +9,31 @@ use crate::{
     binding::{coerce_json_value, deserialize_json_value, nested_value_from_flat_map},
 };
 
-/// Spring Cloud Config `Environment` payload returned by `/{application}/{profile}`.
+/// The configuration for one application, profile set and label, as ordered property
+/// sources.
+///
+/// Over HTTP this is Spring's JSON from `GET /{application}/{profile}[/{label}]`. Over gRPC
+/// the client builds it from the `GetEnvironment` response and fills `name`, `profiles`,
+/// and `label` from the request, the way Spring echoes them.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Environment {
-    /// Application name resolved by the Config Server.
+    /// Application name as the server reports it. Over gRPC it is the application from
+    /// the request.
     pub name: String,
-    /// Active profiles returned by the Config Server.
+    /// Profiles as the server reports them. Over gRPC the client fills this from the
+    /// request as one comma-joined entry, such as `["dev,aws"]`, matching Spring's JSON.
     #[serde(default)]
     pub profiles: Vec<String>,
-    /// Git label, branch, tag, or commit used by the Config Server.
+    /// Label (a branch, tag or commit) as the server reports it. Over gRPC it is the
+    /// request's label or else the client's default label, and `None` when neither is set.
     #[serde(default)]
     pub label: Option<String>,
-    /// Backend version metadata, when available.
+    /// Backend version, such as a git commit id, when the server sends one. Over gRPC an
+    /// empty version becomes `None`.
     #[serde(default)]
     pub version: Option<String>,
-    /// Backend state metadata, when available.
+    /// Backend state, when the server sends one. Over gRPC it is always `Some`, and an
+    /// empty string when the server sets no state.
     #[serde(default)]
     pub state: Option<String>,
     /// Ordered property sources. Earlier entries have higher precedence.
@@ -32,10 +42,11 @@ pub struct Environment {
 }
 
 impl Environment {
-    /// Returns the effective flat property map after applying Spring property-source precedence.
+    /// Merges the property sources into one flat map.
     ///
-    /// Spring Cloud Config returns higher-precedence property sources earlier in the list.
-    /// This method applies them accordingly and returns the final flat key-value map.
+    /// When a key appears in more than one source, the earliest source wins, because the
+    /// server lists the highest-precedence source first. Keys are compared exactly as
+    /// written; Spring's relaxed binding is not applied.
     pub fn effective_properties(&self) -> BTreeMap<String, Value> {
         let mut merged = BTreeMap::new();
 
@@ -48,17 +59,27 @@ impl Environment {
         merged
     }
 
-    /// Converts the effective flat property map into a nested JSON value without scalar coercion.
+    /// Merges the property sources into a nested JSON value and keeps strings as strings.
+    ///
+    /// Same as [`to_value_with_coercion`](Self::to_value_with_coercion) with
+    /// [`ScalarCoercion::None`].
     pub fn to_value(&self) -> Value {
         self.to_value_with_coercion(ScalarCoercion::None)
     }
 
-    /// Converts the effective flat property map into a nested JSON value.
+    /// Merges the property sources into a nested JSON value, applying `coercion` to strings.
+    ///
+    /// Keys are split at `.` and `[n]`: `server.port` becomes `{"server": {"port": ...}}`,
+    /// and `hosts[1]` becomes the second element of a `hosts` array, with `null` filling
+    /// any gap. When keys clash, such as `a` and `a.b`, the key that sorts later wins, so
+    /// the value of `a` is dropped.
     pub fn to_value_with_coercion(&self, coercion: ScalarCoercion) -> Value {
         nested_value_from_flat_map(self.effective_properties(), coercion)
     }
 
-    /// Deserializes the effective configuration into a Rust type using smart scalar coercion.
+    /// Deserializes the merged configuration into `T` with [`ScalarCoercion::Smart`].
+    ///
+    /// Returns [`Error::Bind`](crate::Error::Bind) if the values do not fit `T`.
     pub fn deserialize<T>(&self) -> Result<T>
     where
         T: DeserializeOwned,
@@ -66,7 +87,9 @@ impl Environment {
         self.deserialize_with_coercion(ScalarCoercion::Smart)
     }
 
-    /// Deserializes the effective configuration into a Rust type using the requested coercion mode.
+    /// Deserializes the merged configuration into `T`, applying `coercion` to strings first.
+    ///
+    /// Returns [`Error::Bind`](crate::Error::Bind) if the values do not fit `T`.
     pub fn deserialize_with_coercion<T>(&self, coercion: ScalarCoercion) -> Result<T>
     where
         T: DeserializeOwned,
@@ -77,7 +100,10 @@ impl Environment {
         )
     }
 
-    /// Deserializes the effective configuration into a Rust type without scalar coercion.
+    /// Deserializes the merged configuration into `T` with [`ScalarCoercion::None`], so
+    /// strings stay strings.
+    ///
+    /// Returns [`Error::Bind`](crate::Error::Bind) if the values do not fit `T`.
     pub fn deserialize_strict<T>(&self) -> Result<T>
     where
         T: DeserializeOwned,
@@ -86,12 +112,18 @@ impl Environment {
     }
 }
 
-/// A single Spring property source within an [`Environment`].
+/// One property source in an [`Environment`], such as a single file from the config
+/// repository.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PropertySource {
-    /// Property source name as reported by Spring Cloud Config.
+    /// Property source name as the server reports it.
     pub name: String,
-    /// Flat key-value properties from the source.
+    /// Properties of this source, keyed by flat names such as `server.port` or `hosts[0]`.
+    ///
+    /// Over HTTP the values are the JSON the server sent. Over gRPC typed values become
+    /// JSON numbers, booleans or strings: a `big_integer_value` stays a string unless it
+    /// fits in `u64`, a non-finite double becomes a string, and a property with no value
+    /// becomes `null`.
     #[serde(default)]
     pub source: BTreeMap<String, Value>,
 }

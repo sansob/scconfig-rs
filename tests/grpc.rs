@@ -41,7 +41,7 @@ mod adapter {
         Environment, EnvironmentFormat, PropertySource,
         grpc::{
             EnvironmentCall, FileCall, GrpcChannel, GrpcContract, GrpcFile,
-            MAX_DECODING_MESSAGE_SIZE, RenderedEnvironmentCall, Selector, status_detail,
+            MAX_DECODING_MESSAGE_SIZE, RenderedEnvironmentCall, Target, status_detail,
         },
     };
     use serde_json::Value as Json;
@@ -58,11 +58,11 @@ mod adapter {
         SettingsClient::new(channel).max_decoding_message_size(MAX_DECODING_MESSAGE_SIZE)
     }
 
-    fn target(selector: &Selector) -> Option<pb::Target> {
+    fn wire_target(target: &Target) -> Option<pb::Target> {
         Some(pb::Target {
-            branch: selector.label().unwrap_or_default().to_owned(),
-            apps: selector.applications().join(","),
-            profiles: selector.profiles().to_vec(),
+            branch: target.label().unwrap_or_default().to_owned(),
+            apps: target.applications().join(","),
+            profiles: target.profiles().to_vec(),
         })
     }
 
@@ -132,7 +132,7 @@ mod adapter {
         ) -> Result<Environment, Status> {
             let reply = settings(call.channel())
                 .load(pb::LoadRequest {
-                    target: target(call.selector()),
+                    target: wire_target(call.target()),
                 })
                 .await?
                 .into_inner();
@@ -151,7 +151,7 @@ mod adapter {
                 .render(pb::RenderRequest {
                     style: style.into(),
                     literal: !call.resolve_placeholders().unwrap_or(true),
-                    target: target(call.selector()),
+                    target: wire_target(call.target()),
                 })
                 .await?
                 .into_inner();
@@ -162,7 +162,7 @@ mod adapter {
             let reply = settings(call.channel())
                 .read(pb::ReadRequest {
                     file: call.path().to_owned(),
-                    target: target(call.selector()),
+                    target: wire_target(call.target()),
                 })
                 .await?
                 .into_inner();
@@ -201,7 +201,7 @@ mod adapter {
             call: EnvironmentCall<'_>,
         ) -> Result<Environment, Status> {
             let mut request = Request::new(pb::LoadRequest {
-                target: target(call.selector()),
+                target: wire_target(call.target()),
             });
             request
                 .metadata_mut()
@@ -557,7 +557,7 @@ struct Queue {
 }
 
 #[tokio::test]
-async fn load_maps_values_selector_and_metadata() {
+async fn load_maps_values_target_and_metadata() {
     let (addr, fake) = launch(false).await;
     let client = builder_for(addr)
         .default_label(" main ")

@@ -318,7 +318,7 @@ The message and field names below are placeholders for whatever your proto defin
 ```rust,ignore
 use scconfig_rs::grpc::{
     EnvironmentCall, FileCall, GrpcContract, GrpcFile, MAX_DECODING_MESSAGE_SIZE,
-    RenderedEnvironmentCall, Selector,
+    RenderedEnvironmentCall, Target,
 };
 use scconfig_rs::{Environment, EnvironmentFormat, PropertySource};
 use tonic::Status;
@@ -330,12 +330,12 @@ use pb::config_store_client::ConfigStoreClient;
 
 pub struct MyContract;
 
-fn target(selector: &Selector) -> Option<pb::Target> {
-    Some(pb::Target {
-        applications: selector.applications().to_vec(),
-        profiles: selector.profiles().to_vec(),
-        // An empty label asks the server for its default label.
-        label: selector.label().unwrap_or_default().to_string(),
+fn lookup(target: &Target) -> Option<pb::Lookup> {
+    Some(pb::Lookup {
+        // An empty branch asks the server for its default label.
+        branch: target.label().unwrap_or_default().to_string(),
+        apps: target.applications().join(","),
+        profiles: target.profiles().to_vec(),
     })
 }
 
@@ -348,22 +348,22 @@ impl GrpcContract for MyContract {
     async fn fetch_environment(&self, call: EnvironmentCall<'_>) -> Result<Environment, Status> {
         let reply = ConfigStoreClient::new(call.channel())
             .max_decoding_message_size(MAX_DECODING_MESSAGE_SIZE)
-            .load_environment(pb::EnvironmentQuery { target: target(call.selector()) })
+            .load_environment(pb::EnvironmentQuery { lookup: lookup(call.target()) })
             .await? // a failed call's Status passes through as it is
             .into_inner();
 
         let sources = reply
-            .sources
+            .layers
             .into_iter()
-            .map(|source| PropertySource {
-                name: source.name,
+            .map(|layer| PropertySource {
+                name: layer.name,
                 // Turn each typed value into a serde_json::Value.
-                source: source.entries.into_iter().map(|e| (e.key, to_json(e.value))).collect(),
+                source: layer.values.into_iter().map(|(key, value)| (key, to_json(value))).collect(),
             })
             .collect();
 
         // Fills name, profiles and label the way Spring's JSON endpoint does.
-        Ok(call.environment(reply.version, reply.state, sources))
+        Ok(call.environment(reply.revision, reply.state, sources))
     }
 
     async fn fetch_rendered_environment(
@@ -373,26 +373,26 @@ impl GrpcContract for MyContract {
         let reply = ConfigStoreClient::new(call.channel())
             .max_decoding_message_size(MAX_DECODING_MESSAGE_SIZE)
             .render_environment(pb::RenderQuery {
-                target: target(call.selector()),
+                lookup: lookup(call.target()),
                 yaml: !matches!(call.format(), EnvironmentFormat::Properties),
                 // Spring resolves placeholders unless the caller turned it off.
                 resolve_placeholders: call.resolve_placeholders().unwrap_or(true),
             })
             .await?
             .into_inner();
-        Ok(reply.text)
+        Ok(reply.document)
     }
 
     async fn fetch_file(&self, call: FileCall<'_>) -> Result<GrpcFile, Status> {
         let reply = ConfigStoreClient::new(call.channel())
             .max_decoding_message_size(MAX_DECODING_MESSAGE_SIZE)
             .read_file(pb::FileQuery {
-                target: target(call.selector()),
-                path: call.path().to_string(),
+                lookup: lookup(call.target()),
+                file: call.path().to_string(),
             })
             .await?
             .into_inner();
-        Ok(GrpcFile::new(reply.content).with_content_type(reply.content_type))
+        Ok(GrpcFile::new(reply.data).with_content_type(reply.media_type))
     }
 }
 ```
@@ -438,7 +438,7 @@ let config: AppConfig = BootstrapConfig::from_env()?
 - `timeout` becomes the deadline of each call and is sent to the server as
   `grpc-timeout`; without a timeout, gRPC calls get 30 seconds. A call that runs out of
   time fails with `DeadlineExceeded`. `connect_timeout` works as over HTTP.
-- `call.selector()` gives the applications and profiles split on commas and the label
+- `call.target()` gives the applications and profiles split on commas and the label
   with Spring's `(_)` escape turned back into `/`. The label is the request's label,
   else the builder's default label, else none.
 - Pass `MAX_DECODING_MESSAGE_SIZE` (64 MiB) to your generated client as above. Without
@@ -531,7 +531,7 @@ production.
   resolved by default; see `EnvironmentRequest::resolve_placeholders`.
 - Over HTTP, a `/` in the label is sent as `(_)`, the escape Spring Cloud Config Server
   expects in URLs; application and profile names get the same treatment. Over gRPC the
-  contract gets them from `call.selector()` with a plain `/`, and any `(_)` is turned
+  contract gets them from `call.target()` with a plain `/`, and any `(_)` is turned
   back into `/`.
 - Files come back exactly as stored. Over HTTP the resource request sends
   `Accept: application/octet-stream`, which selects Spring's binary file endpoint, so

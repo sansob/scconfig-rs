@@ -21,7 +21,7 @@ use tonic::{
 
 use super::{
     EnvironmentCall, ErasedContract, FileCall, GrpcChannel, GrpcContract, GrpcOperation,
-    RenderedEnvironmentCall, Selector,
+    RenderedEnvironmentCall, Target,
     connector::{Connector, TlsSettings},
 };
 use crate::{
@@ -191,7 +191,7 @@ impl GrpcBackend {
         request: &EnvironmentRequest,
         default_label: Option<&str>,
     ) -> Result<Environment> {
-        let selector = checked_selector(
+        let target = checked_target(
             request.application(),
             request.profiles(),
             request.label_ref().or(default_label),
@@ -199,7 +199,7 @@ impl GrpcBackend {
         let call = EnvironmentCall {
             channel: self.channel().await,
             request,
-            selector,
+            target,
         };
         self.contract
             .contract
@@ -214,7 +214,7 @@ impl GrpcBackend {
         format: EnvironmentFormat,
         default_label: Option<&str>,
     ) -> Result<String> {
-        let selector = checked_selector(
+        let target = checked_target(
             request.application(),
             request.profiles(),
             request.label_ref().or(default_label),
@@ -222,7 +222,7 @@ impl GrpcBackend {
         let call = RenderedEnvironmentCall {
             channel: self.channel().await,
             request,
-            selector,
+            target,
             format,
         };
         self.contract
@@ -237,7 +237,7 @@ impl GrpcBackend {
         request: &ResourceRequest,
         default_label: Option<&str>,
     ) -> Result<ConfigResource> {
-        let selector = checked_selector(
+        let target = checked_target(
             request.application(),
             request.profiles(),
             request.label_ref().or(default_label),
@@ -253,11 +253,11 @@ impl GrpcBackend {
         if path.is_empty() {
             return Err(Error::EmptyResourcePath);
         }
-        let description = self.describe(GrpcOperation::File, &selector, Some(&path));
+        let description = self.describe(GrpcOperation::File, &target, Some(&path));
         let call = FileCall {
             channel: self.channel().await,
             request,
-            selector,
+            target,
             path,
         };
         let file = self
@@ -281,32 +281,27 @@ impl GrpcBackend {
         request: &EnvironmentRequest,
         default_label: Option<&str>,
     ) -> String {
-        let selector = Selector::new(
+        let target = Target::new(
             request.application(),
             request.profiles(),
             request.label_ref().or(default_label),
         );
-        self.describe(GrpcOperation::RenderedEnvironment, &selector, None)
+        self.describe(GrpcOperation::RenderedEnvironment, &target, None)
     }
 
     /// `{endpoint}/{method} {applications}/{profiles}[/{label}][/{path}]`. It stands in
     /// for the request URL in `ConfigResource::url` and parse errors.
-    fn describe(
-        &self,
-        operation: GrpcOperation,
-        selector: &Selector,
-        path: Option<&str>,
-    ) -> String {
+    fn describe(&self, operation: GrpcOperation, target: &Target, path: Option<&str>) -> String {
         let contract = &self.contract.contract;
         let mut description = format!(
             "{}/{}/{} {}/{}",
             self.target,
             contract.service(),
             contract.method(operation),
-            selector.applications().join(","),
-            selector.profiles().join(",")
+            target.applications().join(","),
+            target.profiles().join(",")
         );
-        for part in [selector.label(), path].into_iter().flatten() {
+        for part in [target.label(), path].into_iter().flatten() {
             description.push('/');
             description.push_str(part);
         }
@@ -337,22 +332,18 @@ impl GrpcBackend {
     }
 }
 
-/// Builds the selector for a call. Comma-only applications or profiles would leave a list
+/// Builds the target for a call. Comma-only applications or profiles would leave a list
 /// empty; such a request is refused here, before the contract runs, so a contract can rely
-/// on [`Selector::applications`] and [`Selector::profiles`] having entries.
-fn checked_selector(
-    application: &str,
-    profiles: &[String],
-    label: Option<&str>,
-) -> Result<Selector> {
-    let selector = Selector::new(application, profiles, label);
-    if selector.applications().is_empty() {
+/// on [`Target::applications`] and [`Target::profiles`] having entries.
+fn checked_target(application: &str, profiles: &[String], label: Option<&str>) -> Result<Target> {
+    let target = Target::new(application, profiles, label);
+    if target.applications().is_empty() {
         return Err(Error::EmptyApplication);
     }
-    if selector.profiles().is_empty() {
+    if target.profiles().is_empty() {
         return Err(Error::EmptyProfiles);
     }
-    Ok(selector)
+    Ok(target)
 }
 
 /// tonic reports its own client deadline as `Cancelled` with the message of

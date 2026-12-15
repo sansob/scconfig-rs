@@ -32,14 +32,14 @@ under Fixed. Everything else below concerns the `grpc` feature.
 ### Added
 
 - `scconfig_rs::grpc` module: `GrpcContract`, the call types `EnvironmentCall`,
-  `RenderedEnvironmentCall` and `FileCall`, `Selector`, `GrpcFile`, `GrpcChannel`,
+  `RenderedEnvironmentCall` and `FileCall`, `Target`, `GrpcFile`, `GrpcChannel`,
   `status_detail` and `MAX_DECODING_MESSAGE_SIZE`.
 - `SpringConfigClientBuilder::grpc` and `BootstrapConfig::grpc_contract`.
 - `EnvironmentCall::environment` fills an `Environment` the way Spring's JSON endpoint
   does, so a result over gRPC looks like one over HTTP.
 - Over gRPC, a request whose application or profiles are nothing but commas and spaces
   fails with `Error::EmptyApplication` or `Error::EmptyProfiles` before the contract
-  runs, so `Selector` lists are never empty. `FileCall::path` is the path the HTTP
+  runs, so `Target` lists are never empty. `FileCall::path` is the path the HTTP
   transport would request (empty segments dropped).
 - A timeout longer than `grpc-timeout` can carry (99,999,999 hours) is cut to that
   limit instead of panicking.

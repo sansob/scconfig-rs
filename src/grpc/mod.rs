@@ -12,7 +12,7 @@
 //!   bundled root certificates and the `danger_*` switches, credentials, custom headers,
 //!   the user agent, the deadline, and turning a failed call into
 //!   `Error::GrpcStatus`.
-//! - The contract only maps messages: it turns the [`Selector`] and the request into your
+//! - The contract only maps messages: it turns the [`Target`] and the request into your
 //!   request message, calls your generated client on [`GrpcChannel`], and turns the reply
 //!   into the crate's types.
 //!
@@ -55,7 +55,7 @@ pub const MAX_DECODING_MESSAGE_SIZE: usize = 64 * 1024 * 1024;
 /// Return a failed call's `Status` unchanged (`?` does that). The client wraps it in
 /// `Error::GrpcStatus` together with the endpoint, the method constant for the operation
 /// and [`error_code`](Self::error_code). When a reply cannot be mapped, return a status
-/// of your own, such as `Status::internal("reply has no selector")`.
+/// of your own, such as `Status::internal("reply has no target")`.
 ///
 /// The trait is not object safe and does not need to be: the client keeps the contract
 /// internally, so `SpringConfigClient` is the same type for HTTP and gRPC.
@@ -72,18 +72,18 @@ pub const MAX_DECODING_MESSAGE_SIZE: usize = 64 * 1024 * 1024;
 ///     const ENVIRONMENT_METHOD: &'static str = "LoadEnvironment";
 ///
 ///     async fn fetch_environment(&self, call: EnvironmentCall<'_>) -> Result<Environment, Status> {
-///         let selector = call.selector();
+///         let target = call.target();
 ///         let reply = pb::config_store_client::ConfigStoreClient::new(call.channel())
 ///             .max_decoding_message_size(MAX_DECODING_MESSAGE_SIZE)
 ///             .load_environment(pb::EnvironmentQuery {
-///                 applications: selector.applications().to_vec(),
-///                 profiles: selector.profiles().to_vec(),
-///                 label: selector.label().unwrap_or_default().to_string(),
+///                 branch: target.label().unwrap_or_default().to_string(),
+///                 apps: target.applications().join(","),
+///                 profiles: target.profiles().to_vec(),
 ///             })
 ///             .await?
 ///             .into_inner();
-///         let sources = reply.sources.into_iter().map(to_property_source).collect();
-///         Ok(call.environment(reply.version, reply.state, sources))
+///         let sources = reply.layers.into_iter().map(to_property_source).collect();
+///         Ok(call.environment(reply.revision, reply.state, sources))
 ///     }
 /// }
 /// ```
@@ -223,13 +223,13 @@ impl<C: GrpcContract> ErasedContract for C {
 /// entries. Entries and the label are trimmed, blank entries are dropped, and the HTTP
 /// escape `(_)` becomes `/`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Selector {
+pub struct Target {
     applications: Vec<String>,
     profiles: Vec<String>,
     label: Option<String>,
 }
 
-impl Selector {
+impl Target {
     pub(crate) fn new(application: &str, profiles: &[String], label: Option<&str>) -> Self {
         let split = |value: &str| -> Vec<String> {
             value
@@ -272,7 +272,7 @@ impl Selector {
 pub struct EnvironmentCall<'a> {
     pub(crate) channel: GrpcChannel,
     pub(crate) request: &'a EnvironmentRequest,
-    pub(crate) selector: Selector,
+    pub(crate) target: Target,
 }
 
 impl EnvironmentCall<'_> {
@@ -283,8 +283,8 @@ impl EnvironmentCall<'_> {
     }
 
     /// Returns what to fetch.
-    pub fn selector(&self) -> &Selector {
-        &self.selector
+    pub fn target(&self) -> &Target {
+        &self.target
     }
 
     /// Returns the request as the caller built it.
@@ -295,7 +295,7 @@ impl EnvironmentCall<'_> {
     /// Builds the [`Environment`] to return, filled in the way Spring's JSON endpoint
     /// fills it, so a result over gRPC looks like one over HTTP: `name` is the requested
     /// application, `profiles` holds the requested profiles as one comma-joined entry
-    /// (`["dev,aws"]`), and `label` is the selector's label.
+    /// (`["dev,aws"]`), and `label` is the target's label.
     ///
     /// An empty `version` becomes `None`. `state` is kept as given, so an empty string
     /// stays `Some("")`, as Spring sends it. Pass proto3 strings as they are.
@@ -308,7 +308,7 @@ impl EnvironmentCall<'_> {
         Environment {
             name: self.request.application().to_string(),
             profiles: vec![self.request.profiles().join(",")],
-            label: self.selector.label.clone(),
+            label: self.target.label.clone(),
             version: non_empty(version.into()),
             state: Some(state.into()),
             property_sources,
@@ -321,7 +321,7 @@ impl EnvironmentCall<'_> {
 pub struct RenderedEnvironmentCall<'a> {
     pub(crate) channel: GrpcChannel,
     pub(crate) request: &'a EnvironmentRequest,
-    pub(crate) selector: Selector,
+    pub(crate) target: Target,
     pub(crate) format: EnvironmentFormat,
 }
 
@@ -333,8 +333,8 @@ impl RenderedEnvironmentCall<'_> {
     }
 
     /// Returns what to fetch.
-    pub fn selector(&self) -> &Selector {
-        &self.selector
+    pub fn target(&self) -> &Target {
+        &self.target
     }
 
     /// Returns the request as the caller built it.
@@ -362,7 +362,7 @@ impl RenderedEnvironmentCall<'_> {
 pub struct FileCall<'a> {
     pub(crate) channel: GrpcChannel,
     pub(crate) request: &'a ResourceRequest,
-    pub(crate) selector: Selector,
+    pub(crate) target: Target,
     pub(crate) path: String,
 }
 
@@ -374,8 +374,8 @@ impl FileCall<'_> {
     }
 
     /// Returns the application, profiles and label to read the file for.
-    pub fn selector(&self) -> &Selector {
-        &self.selector
+    pub fn target(&self) -> &Target {
+        &self.target
     }
 
     /// Returns the request as the caller built it.

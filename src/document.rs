@@ -321,7 +321,7 @@ impl ConfigResource {
     /// Over HTTP this is the request URL, including `?useDefaultLabel=true` when neither a
     /// request label nor a default label was set; it is not updated after redirects. Over
     /// gRPC it is a description of the call: endpoint, the contract's service and method,
-    /// then the selector and path, such as
+    /// then the target and path, such as
     /// `http://config:9090/example.config.v1.ConfigStore/ReadFile app/dev/main/server.conf`.
     /// That is not a URL you can open.
     pub fn url(&self) -> &str {

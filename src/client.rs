@@ -121,14 +121,18 @@ impl SpringConfigClientBuilder {
 
     /// Builds the client.
     pub fn build(self) -> Result<SpringConfigClient> {
-        let mut builder = Client::builder().default_headers(self.headers);
+        // Trust the bundled Mozilla root store only, as earlier releases did, rather than
+        // the operating system store, so behaviour does not depend on the host image.
+        let mut builder = Client::builder()
+            .default_headers(self.headers)
+            .tls_certs_only(bundled_root_certificates(&self.base_url)?);
 
         if self.accept_invalid_certs {
-            builder = builder.danger_accept_invalid_certs(true);
+            builder = builder.tls_danger_accept_invalid_certs(true);
         }
 
         if self.accept_invalid_hostnames {
-            builder = builder.danger_accept_invalid_hostnames(true);
+            builder = builder.tls_danger_accept_invalid_hostnames(true);
         }
 
         if let Some(timeout) = self.timeout {
@@ -139,10 +143,9 @@ impl SpringConfigClientBuilder {
             builder = builder.connect_timeout(connect_timeout);
         }
 
-        builder =
-            builder.user_agent(self.user_agent.unwrap_or_else(|| {
-                format!("{}/{}", env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"))
-            }));
+        builder = builder.user_agent(self.user_agent.unwrap_or_else(|| {
+            format!("{}/{}", env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"))
+        }));
 
         let http_client = builder.build().map_err(|source| Error::Transport {
             url: self.base_url.to_string(),
@@ -445,4 +448,16 @@ impl SpringConfigClient {
 
 fn encode_segment(value: &str) -> String {
     value.trim().replace('/', "(_)")
+}
+
+/// The Mozilla root certificates bundled with the crate.
+fn bundled_root_certificates(base_url: &Url) -> Result<Vec<reqwest::Certificate>> {
+    webpki_root_certs::TLS_SERVER_ROOT_CERTS
+        .iter()
+        .map(|der| reqwest::Certificate::from_der(der.as_ref()))
+        .collect::<std::result::Result<_, _>>()
+        .map_err(|source| Error::Transport {
+            url: base_url.to_string(),
+            source,
+        })
 }

@@ -49,7 +49,7 @@ impl BootstrapConfig {
         I: IntoIterator<Item = P>,
         P: Into<String>,
     {
-        Ok(Self {
+        Self {
             server_url: server_url.into().trim().to_string(),
             application: application.into().trim().to_string(),
             profiles: profiles
@@ -65,7 +65,7 @@ impl BootstrapConfig {
             accept_invalid_tls: false,
             timeout: None,
         }
-        .validate()?)
+        .validate()
     }
 
     /// Builds a bootstrap configuration from environment variables.

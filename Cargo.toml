@@ -7,20 +7,20 @@ license = "MIT"
 description = "Async Rust client for Spring Cloud Config Server"
 readme = "README.md"
 repository = "https://github.com/sansob/scconfig-rs"
-homepage = "https://github.com/sansob/scconfig-rs"
 documentation = "https://docs.rs/scconfig-rs"
 keywords = ["spring", "config", "cloud", "client", "rust"]
 categories = ["config", "web-programming::http-client"]
 
 [dependencies]
-reqwest = { version = "0.12", default-features = false, features = ["http2", "json", "rustls-tls"] }
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-serde_yaml = "0.9"
-thiserror = "2"
-toml = "0.8"
+reqwest = { version = "0.13", default-features = false, features = ["http2", "rustls"] }
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = "1.0.145"
+serde_yaml = "0.9.34"
+thiserror = "2.0.17"
+toml = "1"
+webpki-root-certs = "1"
 
 [dev-dependencies]
-temp-env = "0.3"
-tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
-wiremock = "0.6"
+temp-env = "0.3.6"
+tokio = { version = "1.48", features = ["macros", "rt-multi-thread"] }
+wiremock = "0.6.5"

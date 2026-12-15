@@ -147,7 +147,7 @@ pub trait GrpcContract: Send + Sync + 'static {
     /// unreachable server, where it normally finds nothing.
     ///
     /// The default returns the `reason` of a `google.rpc.ErrorInfo` in the status details,
-    /// if there is one with a non-empty reason. A service that sends its own detail
+    /// if there is one with a reason that is not blank. A service that sends its own detail
     /// message can override this with [`status_detail`] and its generated type.
     fn error_code(&self, status: &Status) -> Option<String> {
         backend::error_info_reason(status)
@@ -247,12 +247,15 @@ impl Selector {
         }
     }
 
-    /// Application names in request order. Never empty.
+    /// Application names in request order. Never empty: a request whose application is
+    /// only commas and spaces fails with `Error::EmptyApplication` before the contract
+    /// runs.
     pub fn applications(&self) -> &[String] {
         &self.applications
     }
 
-    /// Profiles in request order. Never empty.
+    /// Profiles in request order. Never empty: a request whose profiles are only commas
+    /// and spaces fails with `Error::EmptyProfiles` before the contract runs.
     pub fn profiles(&self) -> &[String] {
         &self.profiles
     }
@@ -360,6 +363,7 @@ pub struct FileCall<'a> {
     pub(crate) channel: GrpcChannel,
     pub(crate) request: &'a ResourceRequest,
     pub(crate) selector: Selector,
+    pub(crate) path: String,
 }
 
 impl FileCall<'_> {
@@ -379,9 +383,10 @@ impl FileCall<'_> {
         self.request
     }
 
-    /// Returns the file path, with `/` separators and no leading or trailing slash.
+    /// Returns the file path as the HTTP transport would request it: `/` separators, no
+    /// leading or trailing slash, and no empty segments. Never empty.
     pub fn path(&self) -> &str {
-        self.request.path()
+        &self.path
     }
 }
 

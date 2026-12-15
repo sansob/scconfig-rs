@@ -17,23 +17,25 @@ use crate::{
 /// which fills `name`, `profiles` and `label` from the request the way Spring echoes them.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Environment {
-    /// Application name as the server reports it. Over gRPC it is the application from
-    /// the request.
+    /// Application name as the server reports it. Over gRPC, when the contract builds the
+    /// result with `EnvironmentCall::environment`, it is the application from the request.
     pub name: String,
-    /// Profiles as the server reports them. Over gRPC the client fills this from the
-    /// request as one comma-joined entry, such as `["dev,aws"]`, matching Spring's JSON.
+    /// Profiles as the server reports them. With `EnvironmentCall::environment` over gRPC,
+    /// the requested profiles as one comma-joined entry, such as `["dev,aws"]`, as in
+    /// Spring's JSON.
     #[serde(default)]
     pub profiles: Vec<String>,
-    /// Label (a branch, tag or commit) as the server reports it. Over gRPC it is the
-    /// request's label or else the client's default label, and `None` when neither is set.
+    /// Label (a branch, tag or commit) as the server reports it. With
+    /// `EnvironmentCall::environment` over gRPC, the request's label or else the client's
+    /// default label, and `None` when neither is set.
     #[serde(default)]
     pub label: Option<String>,
-    /// Backend version, such as a git commit id, when the server sends one. Over gRPC an
-    /// empty version becomes `None`.
+    /// Backend version, such as a git commit id, when the server sends one. With
+    /// `EnvironmentCall::environment` over gRPC, an empty version becomes `None`.
     #[serde(default)]
     pub version: Option<String>,
-    /// Backend state, when the server sends one. Over gRPC it is always `Some`, and an
-    /// empty string when the server sets no state.
+    /// Backend state, when the server sends one. With `EnvironmentCall::environment` over
+    /// gRPC it is always `Some`, and an empty string when the server sets no state.
     #[serde(default)]
     pub state: Option<String>,
     /// Ordered property sources. Earlier entries have higher precedence.

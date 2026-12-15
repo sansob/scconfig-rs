@@ -31,6 +31,9 @@ use crate::{
 
 /// Deadline for each call when the builder sets no timeout.
 const DEFAULT_DEADLINE: Duration = Duration::from_secs(30);
+/// The longest deadline `grpc-timeout` can carry (99,999,999 hours). Longer timeouts are
+/// cut to it; tonic panics on anything larger.
+const MAX_DEADLINE: Duration = Duration::from_secs(99_999_999 * 3600);
 
 /// The contract a client or bootstrap configuration holds.
 ///
@@ -133,7 +136,10 @@ impl GrpcBackend {
         let origin: Uri = target
             .parse()
             .map_err(|_| invalid("the host cannot be used in a URI"))?;
-        let deadline = settings.timeout.unwrap_or(DEFAULT_DEADLINE);
+        let deadline = settings
+            .timeout
+            .unwrap_or(DEFAULT_DEADLINE)
+            .min(MAX_DEADLINE);
         let mut endpoint = Endpoint::from_shared(format!("http://{host}:{port}"))
             .map_err(|_| invalid("the host cannot be used in a URI"))?
             .origin(origin)
@@ -185,14 +191,15 @@ impl GrpcBackend {
         request: &EnvironmentRequest,
         default_label: Option<&str>,
     ) -> Result<Environment> {
+        let selector = checked_selector(
+            request.application(),
+            request.profiles(),
+            request.label_ref().or(default_label),
+        )?;
         let call = EnvironmentCall {
             channel: self.channel().await,
             request,
-            selector: Selector::new(
-                request.application(),
-                request.profiles(),
-                request.label_ref().or(default_label),
-            ),
+            selector,
         };
         self.contract
             .contract
@@ -207,14 +214,15 @@ impl GrpcBackend {
         format: EnvironmentFormat,
         default_label: Option<&str>,
     ) -> Result<String> {
+        let selector = checked_selector(
+            request.application(),
+            request.profiles(),
+            request.label_ref().or(default_label),
+        )?;
         let call = RenderedEnvironmentCall {
             channel: self.channel().await,
             request,
-            selector: Selector::new(
-                request.application(),
-                request.profiles(),
-                request.label_ref().or(default_label),
-            ),
+            selector,
             format,
         };
         self.contract
@@ -229,16 +237,23 @@ impl GrpcBackend {
         request: &ResourceRequest,
         default_label: Option<&str>,
     ) -> Result<ConfigResource> {
+        let selector = checked_selector(
+            request.application(),
+            request.profiles(),
+            request.label_ref().or(default_label),
+        )?;
+        // The path the HTTP transport would request: empty segments dropped.
+        let path = request.path_segments().join("/");
+        if path.is_empty() {
+            return Err(Error::EmptyResourcePath);
+        }
+        let description = self.describe(GrpcOperation::File, &selector, Some(&path));
         let call = FileCall {
             channel: self.channel().await,
             request,
-            selector: Selector::new(
-                request.application(),
-                request.profiles(),
-                request.label_ref().or(default_label),
-            ),
+            selector,
+            path,
         };
-        let description = self.describe(GrpcOperation::File, &call.selector, Some(request.path()));
         let file = self
             .contract
             .contract
@@ -316,6 +331,24 @@ impl GrpcBackend {
     }
 }
 
+/// Builds the selector for a call. Comma-only applications or profiles would leave a list
+/// empty; such a request is refused here, before the contract runs, so a contract can rely
+/// on [`Selector::applications`] and [`Selector::profiles`] having entries.
+fn checked_selector(
+    application: &str,
+    profiles: &[String],
+    label: Option<&str>,
+) -> Result<Selector> {
+    let selector = Selector::new(application, profiles, label);
+    if selector.applications().is_empty() {
+        return Err(Error::EmptyApplication);
+    }
+    if selector.profiles().is_empty() {
+        return Err(Error::EmptyProfiles);
+    }
+    Ok(selector)
+}
+
 /// tonic reports its own client deadline as `Cancelled` with the message of
 /// `tonic::TimeoutExpired`. gRPC defines `DeadlineExceeded` for that case, and that is
 /// what other gRPC clients report, so the client reports it the same way.
@@ -378,5 +411,6 @@ struct ErrorInfo {
 
 pub(super) fn error_info_reason(status: &Status) -> Option<String> {
     let bytes = status_detail(status, "google.rpc.ErrorInfo")?;
-    Some(ErrorInfo::decode(bytes.as_slice()).ok()?.reason).filter(|reason| !reason.is_empty())
+    Some(ErrorInfo::decode(bytes.as_slice()).ok()?.reason)
+        .filter(|reason| !reason.trim().is_empty())
 }

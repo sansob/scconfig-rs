@@ -1145,6 +1145,12 @@ async fn default_error_code_uses_error_info_reason_and_futures_spawn() {
         vec![(ERROR_INFO_URL, error_info(""))],
     );
     assert_eq!(LoadOnly.error_code(&empty_reason), None);
+    let blank_reason = rich_status(
+        Code::ResourceExhausted,
+        "blank reason",
+        vec![(ERROR_INFO_URL, error_info("   "))],
+    );
+    assert_eq!(LoadOnly.error_code(&blank_reason), None);
     assert_eq!(LoadOnly.error_code(&Status::internal("plain")), None);
 
     let rendered = tokio::spawn({
@@ -1247,4 +1253,83 @@ fn no_proto_or_generated_code_in_the_crate() {
             }
         }
     }
+}
+
+#[tokio::test]
+async fn comma_only_names_are_refused_before_the_contract() {
+    let (addr, fake) = launch(false).await;
+    let client = builder_for(addr).build().unwrap();
+
+    // Both requests pass their own validation but leave nothing after the comma split.
+    let no_application = EnvironmentRequest::new(" , ", ["qa"]).unwrap();
+    assert!(matches!(
+        client.fetch_environment(&no_application).await.unwrap_err(),
+        Error::EmptyApplication
+    ));
+    let no_profiles = EnvironmentRequest::new("orders", [",", " "]).unwrap();
+    assert!(matches!(
+        client
+            .fetch_environment_as_text(&no_profiles, EnvironmentFormat::Yaml)
+            .await
+            .unwrap_err(),
+        Error::EmptyProfiles
+    ));
+    let file = ResourceRequest::new(",", ["qa"], "pool.conf").unwrap();
+    assert!(matches!(
+        client.fetch_resource(&file).await.unwrap_err(),
+        Error::EmptyApplication
+    ));
+
+    assert!(
+        fake.log.lock().unwrap().is_empty(),
+        "no call may reach the server"
+    );
+}
+
+#[tokio::test]
+async fn file_paths_reach_the_contract_as_http_would_send_them() {
+    let (addr, fake) = launch(false).await;
+    let client = builder_for(addr).build().unwrap();
+
+    // Whitespace before the slash keeps the slash in ResourceRequest::path().
+    let leading = ResourceRequest::new("orders", ["qa"], " /pool.conf").unwrap();
+    assert_eq!(leading.path(), "/pool.conf");
+    let resource = client.fetch_resource(&leading).await.unwrap();
+    assert_eq!(fake.last().read().file, "pool.conf");
+    assert!(
+        resource.url().ends_with(" orders/qa/pool.conf"),
+        "{}",
+        resource.url()
+    );
+
+    let doubled = ResourceRequest::new("orders", ["qa"], "img//badge.png").unwrap();
+    client.fetch_resource(&doubled).await.unwrap();
+    assert_eq!(fake.last().read().file, "img/badge.png");
+}
+
+#[tokio::test]
+async fn a_huge_timeout_is_capped_instead_of_panicking() {
+    let (addr, fake) = launch(false).await;
+    let client = builder_for(addr)
+        .timeout(Duration::from_secs(u64::MAX))
+        .build()
+        .unwrap();
+    client.fetch_environment(&orders()).await.unwrap();
+    assert_eq!(fake.last().header("grpc-timeout"), Some("99999999H"));
+
+    // The same value can come from the environment.
+    let server_url = format!("http://{addr}");
+    let bootstrap = temp_env::with_vars(
+        [
+            ("SPRING_CONFIG_SERVER_URL", Some(server_url.as_str())),
+            ("SPRING_APPLICATION_NAME", Some("orders")),
+            ("SPRING_PROFILES_ACTIVE", Some("qa")),
+            ("SPRING_CONFIG_TRANSPORT", Some("grpc")),
+            ("SPRING_CONFIG_TIMEOUT_SECS", Some("18446744073709551615")),
+        ],
+        BootstrapConfig::from_env,
+    )
+    .unwrap()
+    .grpc_contract(SettingsContract);
+    bootstrap.build_client().unwrap();
 }

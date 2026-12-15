@@ -122,15 +122,16 @@ impl EnvironmentRequest {
     /// Returns `true` only if [`resolve_placeholders(true)`](Self::resolve_placeholders)
     /// was called.
     ///
-    /// `false` also covers the case where it was never called. Then the HTTP client lets
-    /// the server decide (Spring resolves by default) and the gRPC client asks for
-    /// resolution.
+    /// `false` also covers the case where it was never called. Then the HTTP client sends
+    /// no parameter and the server decides (Spring resolves by default); over gRPC the
+    /// contract gets `None` from `RenderedEnvironmentCall::resolve_placeholders` and
+    /// decides itself.
     pub fn resolve_placeholders_enabled(&self) -> bool {
         self.resolve_placeholders.unwrap_or(false)
     }
 
     /// Returns the caller's placeholder choice, or `None` if `resolve_placeholders` was
-    /// never called. HTTP then sends no parameter; gRPC sends `true`.
+    /// never called. HTTP then sends no parameter; a gRPC contract receives the `None`.
     pub(crate) fn resolve_placeholders_choice(&self) -> Option<bool> {
         self.resolve_placeholders
     }

@@ -455,8 +455,9 @@ let config: AppConfig = BootstrapConfig::from_env()?
 The 1.x `grpc` feature shipped a built-in contract; 2.0 removed it. To keep using a
 service you reached through it, write a contract for its proto as shown above, replace
 `.transport(Transport::Grpc)` with `.grpc(MyContract)`, and call
-`.grpc_contract(MyContract)` on `BootstrapConfig`. `Error::GrpcStatus::method` now holds
-the contract's method constant, `error_code` comes from `GrpcContract::error_code`, and a
+`.grpc_contract(MyContract)` on `BootstrapConfig`. `Error::GrpcStatus` is now
+`#[non_exhaustive]`, so patterns that take it apart need `..`; its `method` holds the
+contract's method constant, `error_code` comes from `GrpcContract::error_code`, and a
 client deadline is reported as `DeadlineExceeded` instead of `Cancelled`. Nothing changed
 for HTTP users.
 

@@ -1,0 +1,129 @@
+syntax = "proto3";
+
+package configserver.v1;
+
+// ConfigService is a gRPC counterpart of the Spring Cloud Config Server HTTP API.
+// It keeps the same resolution model:
+// application name(s) x profile(s) x label -> ordered property sources.
+//
+// scconfig-rs uses this contract when a client is built with the gRPC transport.
+// A server that implements it can be used from Rust in place of the HTTP API.
+service ConfigService {
+  // Ordered property sources for one environment, highest precedence first.
+  // Equivalent of GET /{application}/{profile}[/{label}].
+  rpc GetEnvironment(GetEnvironmentRequest) returns (GetEnvironmentResponse);
+
+  // The same environment merged into one document.
+  // Equivalent of GET [/{label}]/{application}-{profile}.{yml|properties|json}.
+  rpc GetRenderedEnvironment(GetRenderedEnvironmentRequest) returns (GetRenderedEnvironmentResponse);
+
+  // One plain file from the configuration repository.
+  // Equivalent of GET /{application}/{profile}/{label}/{path}.
+  rpc GetFile(GetFileRequest) returns (GetFileResponse);
+}
+
+// EnvironmentSelector names what to resolve. Shared by every RPC.
+message EnvironmentSelector {
+  // Application names, lowest precedence first. At least one.
+  repeated string applications = 1;
+  // Profiles, lowest precedence first. At least one.
+  repeated string profiles = 2;
+  // Branch, tag or commit. Empty means the server's default label.
+  string label = 3;
+}
+
+message GetEnvironmentRequest {
+  EnvironmentSelector selector = 1;
+  // Resolve ${...} placeholders inside string values before returning them.
+  bool resolve_placeholders = 2;
+  // Version the caller already holds. When it equals the resolved version the
+  // response carries not_modified = true and no property sources.
+  string known_version = 3;
+}
+
+message GetEnvironmentResponse {
+  // The resolved selector, with the effective label.
+  EnvironmentSelector selector = 1;
+  // Backend version (for example a commit) the property sources were read from.
+  string version = 2;
+  // Backend state marker, as in the Spring Environment payload.
+  string state = 3;
+  // Highest precedence first. Empty when nothing matched.
+  repeated PropertySource property_sources = 4;
+  bool not_modified = 5;
+}
+
+// PropertySource is one file, or one document of a multi-document YAML file.
+message PropertySource {
+  string name = 1;
+  // Path of the file inside the configuration repository.
+  string path = 2;
+  // Flattened keys ("a.b[0].c") in file order.
+  repeated Property properties = 3;
+}
+
+message Property {
+  string key = 1;
+  oneof value {
+    string string_value = 2;
+    int64 int_value = 3;
+    double double_value = 4;
+    bool bool_value = 5;
+    // Integers that do not fit in int64, as decimal digits.
+    string big_integer_value = 6;
+  }
+  // Where the value was written in its file, when known.
+  Origin origin = 7;
+}
+
+// Origin is a 1-based position in a source file.
+message Origin {
+  uint32 line = 1;
+  uint32 column = 2;
+}
+
+enum RenderFormat {
+  RENDER_FORMAT_UNSPECIFIED = 0;
+  RENDER_FORMAT_JSON = 1;
+  RENDER_FORMAT_YAML = 2;
+  RENDER_FORMAT_PROPERTIES = 3;
+}
+
+message GetRenderedEnvironmentRequest {
+  EnvironmentSelector selector = 1;
+  RenderFormat format = 2;
+  // Spring resolves placeholders in rendered documents by default; false keeps ${...}.
+  bool resolve_placeholders = 3;
+}
+
+message GetRenderedEnvironmentResponse {
+  string version = 1;
+  RenderFormat format = 2;
+  // UTF-8 document: nested for JSON and YAML, flat keys for properties.
+  string content = 3;
+  string content_type = 4;
+}
+
+message GetFileRequest {
+  EnvironmentSelector selector = 1;
+  // Path relative to the server's search locations, e.g. "templates/receipt.html".
+  string path = 2;
+  // Resolve ${...} in a text file against the selector's environment.
+  bool resolve_placeholders = 3;
+}
+
+message GetFileResponse {
+  string version = 1;
+  // Repository path the file was found at.
+  string path = 2;
+  bytes content = 3;
+  string content_type = 4;
+}
+
+// ErrorDetail travels in the google.rpc.Status details of a failed call
+// (grpc-status-details-bin), next to the gRPC status code. `code` is a stable,
+// machine-readable reason such as "CFG-LABEL-NOT-FOUND".
+message ErrorDetail {
+  string code = 1;
+  string detail = 2;
+}

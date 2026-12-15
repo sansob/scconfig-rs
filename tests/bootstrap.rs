@@ -92,3 +92,43 @@ fn rejects_invalid_insecure_tls_environment_variable() {
         },
     );
 }
+
+#[cfg(not(feature = "grpc"))]
+#[test]
+fn grpc_transport_needs_the_grpc_feature() {
+    let error = temp_env::with_vars(
+        [
+            ("SPRING_CONFIG_SERVER_URL", Some("http://localhost:9090")),
+            ("SPRING_APPLICATION_NAME", Some("inventory-service")),
+            ("SPRING_CONFIG_TRANSPORT", Some("grpc")),
+        ],
+        BootstrapConfig::from_env,
+    )
+    .unwrap_err();
+
+    assert!(matches!(
+        error,
+        Error::InvalidEnvironmentVariable {
+            name: "SPRING_CONFIG_TRANSPORT",
+            ..
+        }
+    ));
+}
+
+#[test]
+fn transport_defaults_to_http() {
+    let bootstrap = temp_env::with_vars(
+        [
+            ("SPRING_CONFIG_SERVER_URL", Some("http://localhost:8888")),
+            ("SPRING_APPLICATION_NAME", Some("inventory-service")),
+            ("SPRING_CONFIG_TRANSPORT", None),
+        ],
+        BootstrapConfig::from_env,
+    )
+    .unwrap();
+
+    assert_eq!(
+        bootstrap.build_client().unwrap().transport(),
+        scconfig_rs::Transport::Http
+    );
+}

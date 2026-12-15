@@ -19,6 +19,45 @@ enum Auth {
     Bearer(String),
 }
 
+impl Auth {
+    /// The `authorization` value, for transports that do not build it themselves.
+    #[cfg(feature = "grpc")]
+    fn header_value(&self) -> String {
+        use base64::Engine as _;
+
+        match self {
+            Self::Basic { username, password } => {
+                let credentials = format!("{username}:{}", password.as_deref().unwrap_or(""));
+                format!(
+                    "Basic {}",
+                    base64::engine::general_purpose::STANDARD.encode(credentials)
+                )
+            }
+            Self::Bearer(token) => format!("Bearer {token}"),
+        }
+    }
+}
+
+/// The protocol a [`SpringConfigClient`] uses to reach the config server.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum Transport {
+    /// The Spring Cloud Config Server HTTP API. This is the default.
+    #[default]
+    Http,
+    /// gRPC, against a server that implements `configserver.v1.ConfigService`
+    /// (the contract ships with the crate in `proto/`). Needs the `grpc` cargo feature.
+    #[cfg(feature = "grpc")]
+    Grpc,
+}
+
+#[derive(Debug, Clone)]
+enum Backend {
+    Http(Client),
+    #[cfg(feature = "grpc")]
+    Grpc(Box<crate::grpc::GrpcBackend>),
+}
+
 /// Builder for [`SpringConfigClient`].
 #[derive(Debug, Clone)]
 pub struct SpringConfigClientBuilder {
@@ -31,9 +70,21 @@ pub struct SpringConfigClientBuilder {
     connect_timeout: Option<Duration>,
     user_agent: Option<String>,
     headers: HeaderMap,
+    transport: Transport,
 }
 
 impl SpringConfigClientBuilder {
+    /// Selects the protocol used to reach the config server. Defaults to [`Transport::Http`].
+    ///
+    /// With `Transport::Grpc` the base URL is the gRPC endpoint, such as
+    /// `http://config-server:9090` or `https://config.example.org`, without a path.
+    /// Every other builder setting applies to both transports: headers are sent as
+    /// gRPC metadata, and when no timeout is set gRPC calls get a 30 second deadline.
+    pub fn transport(mut self, transport: Transport) -> Self {
+        self.transport = transport;
+        self
+    }
+
     /// Sets a default label used when a request does not provide one explicitly.
     pub fn default_label(mut self, label: impl Into<String>) -> Self {
         let label = label.into().trim().to_string();
@@ -121,14 +172,51 @@ impl SpringConfigClientBuilder {
 
     /// Builds the client.
     pub fn build(self) -> Result<SpringConfigClient> {
-        let mut builder = Client::builder().default_headers(self.headers);
+        let user_agent = self
+            .user_agent
+            .clone()
+            .unwrap_or_else(|| format!("{}/{}", env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION")));
+
+        let backend = match self.transport {
+            Transport::Http => Backend::Http(self.build_http_client(user_agent)?),
+            #[cfg(feature = "grpc")]
+            Transport::Grpc => Backend::Grpc(Box::new(crate::grpc::GrpcBackend::new(
+                crate::grpc::GrpcSettings {
+                    base_url: &self.base_url,
+                    tls: crate::grpc::TlsSettings {
+                        accept_invalid_certs: self.accept_invalid_certs,
+                        accept_invalid_hostnames: self.accept_invalid_hostnames,
+                    },
+                    timeout: self.timeout,
+                    connect_timeout: self.connect_timeout,
+                    user_agent: &user_agent,
+                    headers: &self.headers,
+                    authorization: self.auth.as_ref().map(Auth::header_value),
+                },
+            )?)),
+        };
+
+        Ok(SpringConfigClient {
+            base_url: self.base_url,
+            default_label: self.default_label,
+            auth: self.auth,
+            backend,
+        })
+    }
+
+    fn build_http_client(&self, user_agent: String) -> Result<Client> {
+        // Trust the bundled Mozilla root store only, as earlier releases did, rather than
+        // the operating system store, so behaviour does not depend on the host image.
+        let mut builder = Client::builder()
+            .default_headers(self.headers.clone())
+            .tls_certs_only(bundled_root_certificates(&self.base_url)?);
 
         if self.accept_invalid_certs {
-            builder = builder.danger_accept_invalid_certs(true);
+            builder = builder.tls_danger_accept_invalid_certs(true);
         }
 
         if self.accept_invalid_hostnames {
-            builder = builder.danger_accept_invalid_hostnames(true);
+            builder = builder.tls_danger_accept_invalid_hostnames(true);
         }
 
         if let Some(timeout) = self.timeout {
@@ -139,22 +227,13 @@ impl SpringConfigClientBuilder {
             builder = builder.connect_timeout(connect_timeout);
         }
 
-        builder =
-            builder.user_agent(self.user_agent.unwrap_or_else(|| {
-                format!("{}/{}", env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"))
-            }));
-
-        let http_client = builder.build().map_err(|source| Error::Transport {
-            url: self.base_url.to_string(),
-            source,
-        })?;
-
-        Ok(SpringConfigClient {
-            base_url: self.base_url,
-            default_label: self.default_label,
-            auth: self.auth,
-            http_client,
-        })
+        builder
+            .user_agent(user_agent)
+            .build()
+            .map_err(|source| Error::Transport {
+                url: self.base_url.to_string(),
+                source,
+            })
     }
 }
 
@@ -164,7 +243,7 @@ pub struct SpringConfigClient {
     base_url: Url,
     default_label: Option<String>,
     auth: Option<Auth>,
-    http_client: Client,
+    backend: Backend,
 }
 
 impl SpringConfigClient {
@@ -190,13 +269,38 @@ impl SpringConfigClient {
             connect_timeout: None,
             user_agent: None,
             headers: HeaderMap::new(),
+            transport: Transport::Http,
         })
+    }
+
+    /// Returns the protocol this client uses.
+    pub fn transport(&self) -> Transport {
+        match self.backend {
+            Backend::Http(_) => Transport::Http,
+            #[cfg(feature = "grpc")]
+            Backend::Grpc(_) => Transport::Grpc,
+        }
     }
 
     /// Fetches the Spring `Environment` JSON payload.
     pub async fn fetch_environment(&self, request: &EnvironmentRequest) -> Result<Environment> {
+        match &self.backend {
+            Backend::Http(client) => self.http_environment(client, request).await,
+            #[cfg(feature = "grpc")]
+            Backend::Grpc(grpc) => {
+                grpc.environment(request, self.default_label.as_deref())
+                    .await
+            }
+        }
+    }
+
+    async fn http_environment(
+        &self,
+        client: &Client,
+        request: &EnvironmentRequest,
+    ) -> Result<Environment> {
         let url = self.environment_url(request, None)?;
-        let response = self.send(url.clone()).await?;
+        let response = self.send(client, url.clone()).await?;
         let body = self.read_text(response, &url).await?;
 
         serde_json::from_str(&body).map_err(|source| Error::Json {
@@ -219,8 +323,24 @@ impl SpringConfigClient {
         request: &EnvironmentRequest,
         format: EnvironmentFormat,
     ) -> Result<String> {
+        match &self.backend {
+            Backend::Http(client) => self.http_environment_text(client, request, format).await,
+            #[cfg(feature = "grpc")]
+            Backend::Grpc(grpc) => {
+                grpc.rendered_environment(request, format, self.default_label.as_deref())
+                    .await
+            }
+        }
+    }
+
+    async fn http_environment_text(
+        &self,
+        client: &Client,
+        request: &EnvironmentRequest,
+        format: EnvironmentFormat,
+    ) -> Result<String> {
         let url = self.environment_url(request, Some(format))?;
-        let response = self.send(url.clone()).await?;
+        let response = self.send(client, url.clone()).await?;
         self.read_text(response, &url).await
     }
 
@@ -230,7 +350,17 @@ impl SpringConfigClient {
         request: &EnvironmentRequest,
         format: EnvironmentFormat,
     ) -> Result<ConfigDocument> {
-        let origin = self.environment_url(request, Some(format))?.to_string();
+        let origin = match &self.backend {
+            Backend::Http(_) => self.environment_url(request, Some(format))?.to_string(),
+            #[cfg(feature = "grpc")]
+            Backend::Grpc(grpc) => grpc.describe(
+                "GetRenderedEnvironment",
+                request.application(),
+                request.profiles(),
+                request.label_ref().or(self.default_label.as_deref()),
+                None,
+            ),
+        };
         let text = self.fetch_environment_as_text(request, format).await?;
         let document_format = match format {
             EnvironmentFormat::Yml | EnvironmentFormat::Yaml => DocumentFormat::Yaml,
@@ -245,9 +375,22 @@ impl SpringConfigClient {
     /// The request always includes `Accept: application/octet-stream` so the same API works
     /// for both text and binary files.
     pub async fn fetch_resource(&self, request: &ResourceRequest) -> Result<ConfigResource> {
+        match &self.backend {
+            Backend::Http(client) => self.http_resource(client, request).await,
+            #[cfg(feature = "grpc")]
+            Backend::Grpc(grpc) => grpc.file(request, self.default_label.as_deref()).await,
+        }
+    }
+
+    async fn http_resource(
+        &self,
+        client: &Client,
+        request: &ResourceRequest,
+    ) -> Result<ConfigResource> {
         let url = self.resource_url(request)?;
         let response = self
             .send_with_header(
+                client,
                 url.clone(),
                 ACCEPT,
                 HeaderValue::from_static("application/octet-stream"),
@@ -293,8 +436,8 @@ impl SpringConfigClient {
         self.fetch_resource(request).await?.deserialize()
     }
 
-    async fn send(&self, url: Url) -> Result<reqwest::Response> {
-        let request = self.apply_auth(self.http_client.get(url.clone()));
+    async fn send(&self, client: &Client, url: Url) -> Result<reqwest::Response> {
+        let request = self.apply_auth(client.get(url.clone()));
         let response = request.send().await.map_err(|source| Error::Transport {
             url: url.to_string(),
             source,
@@ -305,12 +448,13 @@ impl SpringConfigClient {
 
     async fn send_with_header(
         &self,
+        client: &Client,
         url: Url,
         header_name: HeaderName,
         header_value: HeaderValue,
     ) -> Result<reqwest::Response> {
         let request = self
-            .apply_auth(self.http_client.get(url.clone()))
+            .apply_auth(client.get(url.clone()))
             .header(header_name, header_value);
         let response = request.send().await.map_err(|source| Error::Transport {
             url: url.to_string(),
@@ -379,29 +523,30 @@ impl SpringConfigClient {
                 .path_segments_mut()
                 .map_err(|_| Error::InvalidBaseUrl(error_url.clone()))?;
 
-            segments.push(&application);
-
-            match (format, effective_label.as_deref()) {
-                (None, Some(label)) => {
+            match format {
+                // /{application}/{profile}[/{label}]
+                None => {
+                    segments.push(&application);
                     segments.push(&profiles);
-                    segments.push(label);
+                    if let Some(label) = effective_label.as_deref() {
+                        segments.push(label);
+                    }
                 }
-                (None, None) => {
-                    segments.push(&profiles);
-                }
-                (Some(format), Some(label)) => {
-                    segments.push(&profiles);
-                    segments.push(&format!("{label}{}", format.suffix()));
-                }
-                (Some(format), None) => {
-                    segments.push(&format!("{profiles}{}", format.suffix()));
+                // [/{label}]/{application}-{profile}.{yml|yaml|properties}
+                Some(format) => {
+                    if let Some(label) = effective_label.as_deref() {
+                        segments.push(label);
+                    }
+                    segments.push(&format!("{application}-{profiles}{}", format.suffix()));
                 }
             }
         }
 
-        if format.is_some() && request.resolve_placeholders_enabled() {
-            url.query_pairs_mut()
-                .append_pair("resolvePlaceholders", "true");
+        if let (Some(_), Some(resolve)) = (format, request.resolve_placeholders_choice()) {
+            url.query_pairs_mut().append_pair(
+                "resolvePlaceholders",
+                if resolve { "true" } else { "false" },
+            );
         }
 
         Ok(url)
@@ -445,4 +590,16 @@ impl SpringConfigClient {
 
 fn encode_segment(value: &str) -> String {
     value.trim().replace('/', "(_)")
+}
+
+/// The Mozilla root certificates bundled with the crate.
+fn bundled_root_certificates(base_url: &Url) -> Result<Vec<reqwest::Certificate>> {
+    webpki_root_certs::TLS_SERVER_ROOT_CERTS
+        .iter()
+        .map(|der| reqwest::Certificate::from_der(der.as_ref()))
+        .collect::<std::result::Result<_, _>>()
+        .map_err(|source| Error::Transport {
+            url: base_url.to_string(),
+            source,
+        })
 }

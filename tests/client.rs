@@ -4,7 +4,7 @@ use scconfig_rs::{
 use serde::Deserialize;
 use wiremock::{
     Mock, MockServer, ResponseTemplate,
-    matchers::{header, method, path, query_param},
+    matchers::{header, method, path, query_param, query_param_is_missing},
 };
 
 #[derive(Debug, Deserialize)]
@@ -100,7 +100,7 @@ async fn fetches_yaml_environment_with_placeholder_resolution() {
     let server = MockServer::start().await;
 
     Mock::given(method("GET"))
-        .and(path("/inventory-service/dev/main.yaml"))
+        .and(path("/main/inventory-service-dev.yaml"))
         .and(query_param("resolvePlaceholders", "true"))
         .respond_with(
             ResponseTemplate::new(200)
@@ -244,4 +244,48 @@ fn builder_accepts_development_tls_overrides() {
         .unwrap();
 
     let _ = client;
+}
+
+#[tokio::test]
+async fn fetches_alternative_formats_from_spring_paths() {
+    let server = MockServer::start().await;
+
+    Mock::given(method("GET"))
+        .and(path("/config/inventory-service-dev,aws.properties"))
+        .and(query_param("resolvePlaceholders", "false"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("a.b=${c}\n"))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/config/release(_)1/inventory-service-dev.yml"))
+        .and(query_param_is_missing("resolvePlaceholders"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("a: 1\n"))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let client = SpringConfigClient::builder(format!("{}/config", server.uri()))
+        .unwrap()
+        .build()
+        .unwrap();
+
+    let unlabelled = EnvironmentRequest::new("inventory-service", ["dev", "aws"])
+        .unwrap()
+        .resolve_placeholders(false);
+    let properties = client
+        .fetch_environment_as_text(&unlabelled, EnvironmentFormat::Properties)
+        .await
+        .unwrap();
+    assert_eq!(properties, "a.b=${c}\n");
+
+    let labelled = EnvironmentRequest::new("inventory-service", ["dev"])
+        .unwrap()
+        .label("release/1");
+    let yaml = client
+        .fetch_environment_as_text(&labelled, EnvironmentFormat::Yml)
+        .await
+        .unwrap();
+    assert_eq!(yaml, "a: 1\n");
 }

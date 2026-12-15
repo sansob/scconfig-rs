@@ -460,8 +460,9 @@ service you reached through it, write a contract for its proto as shown above, r
 `.grpc_contract(MyContract)` on `BootstrapConfig`. `Error::GrpcStatus` is now
 `#[non_exhaustive]`, so patterns that take it apart need `..`; its `method` holds the
 contract's method constant, `error_code` comes from `GrpcContract::error_code`, and a
-client deadline is reported as `DeadlineExceeded` instead of `Cancelled`. Nothing changed
-for HTTP users.
+client deadline is reported as `DeadlineExceeded` instead of `Cancelled`. For HTTP users
+the API is unchanged; the only difference is a fix for resource paths made only of `.`,
+`..` and slashes (see the changelog).
 
 ### Same shape in .NET
 

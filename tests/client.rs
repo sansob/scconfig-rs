@@ -289,3 +289,24 @@ async fn fetches_alternative_formats_from_spring_paths() {
         .unwrap();
     assert_eq!(yaml, "a: 1\n");
 }
+
+#[tokio::test]
+async fn refuses_a_resource_path_with_no_file_segment() {
+    // Nothing listens here: the request must fail before it is sent.
+    let client = SpringConfigClient::builder("http://127.0.0.1:9")
+        .unwrap()
+        .default_label("main")
+        .build()
+        .unwrap();
+
+    for path in ["./..", " / ", "../."] {
+        let request = ResourceRequest::new("inventory-service", ["dev"], path).unwrap();
+        assert!(
+            matches!(
+                client.fetch_resource(&request).await.unwrap_err(),
+                scconfig_rs::Error::EmptyResourcePath
+            ),
+            "{path:?}"
+        );
+    }
+}

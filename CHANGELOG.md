@@ -10,9 +10,9 @@ implementing `scconfig_rs::grpc::GrpcContract` with the client tonic generates f
 proto, and the crate keeps handling the connection. The crate contains no `.proto` file
 and no generated code.
 
-Nothing changed for HTTP users: with default features the public API is the same as
-1.0.1 (`cargo semver-checks` passes as a minor release). Everything below concerns the
-`grpc` feature.
+For HTTP users the public API is the same as 1.0.1 (`cargo semver-checks` passes as a
+minor release with default features), and the only change in behaviour is the fix listed
+under Fixed. Everything else below concerns the `grpc` feature.
 
 ### Breaking (`grpc` feature)
 
@@ -43,6 +43,13 @@ Nothing changed for HTTP users: with default features the public API is the same
   transport would request (empty segments dropped).
 - A timeout longer than `grpc-timeout` can carry (99,999,999 hours) is cut to that
   limit instead of panicking.
+
+### Fixed
+
+- `fetch_resource` and the methods built on it refuse a path made only of `.`, `..` and
+  slash segments (such as `./..` or ` / `) with `Error::EmptyResourcePath`. Before, such
+  a path left no file segment in the URL, and Spring answered with the environment
+  instead of a file.
 
 ### Unchanged
 

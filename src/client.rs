@@ -484,7 +484,8 @@ impl SpringConfigClient {
     /// `GET /{application}/{profile}/{path}?useDefaultLabel=true` when neither the request
     /// nor the builder sets a label. Spring serves that unlabelled route only for files
     /// directly in a search location; a file in a subdirectory answers 404 there, so set a
-    /// label for those. It sends `Accept: application/octet-stream`, so Spring
+    /// label for those. `.` and `..` segments are dropped, not resolved, and a path made
+    /// only of them fails with [`Error::EmptyResourcePath`] before any request. It sends `Accept: application/octet-stream`, so Spring
     /// returns the file as stored, without resolving placeholders, and binary files arrive
     /// intact. Over gRPC it is the contract's `fetch_file`, which asks for the file the
     /// same way, without placeholder resolution.
@@ -687,6 +688,14 @@ impl SpringConfigClient {
             .or(self.default_label.as_deref())
             .map(encode_segment);
         let resource_segments = request.path_segments();
+        // The url crate drops `.` and `..` segments. A path made only of them would leave
+        // no file segment, and Spring would answer with the environment instead of a file.
+        if resource_segments
+            .iter()
+            .all(|segment| segment == "." || segment == "..")
+        {
+            return Err(Error::EmptyResourcePath);
+        }
 
         {
             let mut segments = url

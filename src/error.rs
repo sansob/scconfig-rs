@@ -141,6 +141,37 @@ pub enum Error {
         format: &'static str,
     },
 
+    /// The base URL cannot be used as a gRPC endpoint.
+    #[cfg(feature = "grpc")]
+    #[error("gRPC endpoint {endpoint} is invalid: {reason}")]
+    InvalidGrpcEndpoint {
+        /// The base URL.
+        endpoint: String,
+        /// Why it cannot be used.
+        reason: &'static str,
+    },
+
+    /// A gRPC call failed: the server returned a non-OK status, or the connection
+    /// failed (reported as `Unavailable`).
+    #[cfg(feature = "grpc")]
+    #[error(
+        "gRPC call {method} to {endpoint} failed with {code:?}: {message}",
+        code = .status.code(),
+        message = .status.message()
+    )]
+    GrpcStatus {
+        /// The gRPC endpoint.
+        endpoint: String,
+        /// The `configserver.v1.ConfigService` method that was called.
+        method: &'static str,
+        /// The machine-readable reason from the server's error details, such as
+        /// `CFG-LABEL-NOT-FOUND`, when it sent one.
+        error_code: Option<String>,
+        /// The gRPC status.
+        #[source]
+        status: Box<tonic::Status>,
+    },
+
     /// The configuration payload could not be bound into the requested Rust type.
     #[error("failed to bind configuration from {origin}: {source}")]
     Bind {

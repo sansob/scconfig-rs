@@ -2,7 +2,7 @@ use std::{env, time::Duration};
 
 use serde::de::DeserializeOwned;
 
-use crate::{Environment, EnvironmentRequest, Error, Result, SpringConfigClient};
+use crate::{Environment, EnvironmentRequest, Error, Result, SpringConfigClient, Transport};
 
 /// Environment-driven bootstrap settings for Spring Cloud Config Server.
 ///
@@ -19,6 +19,7 @@ pub struct BootstrapConfig {
     bearer_token: Option<String>,
     accept_invalid_tls: bool,
     timeout: Option<Duration>,
+    transport: Transport,
 }
 
 impl BootstrapConfig {
@@ -40,6 +41,8 @@ impl BootstrapConfig {
     pub const INSECURE_TLS_ENV: &'static str = "SPRING_CONFIG_INSECURE_TLS";
     /// Environment variable used for request timeout in seconds.
     pub const TIMEOUT_SECONDS_ENV: &'static str = "SPRING_CONFIG_TIMEOUT_SECS";
+    /// Environment variable used to select the transport: `http` (default) or `grpc`.
+    pub const TRANSPORT_ENV: &'static str = "SPRING_CONFIG_TRANSPORT";
 
     /// Creates a bootstrap configuration explicitly.
     pub fn new<A, S, I, P>(server_url: A, application: S, profiles: I) -> Result<Self>
@@ -64,6 +67,7 @@ impl BootstrapConfig {
             bearer_token: None,
             accept_invalid_tls: false,
             timeout: None,
+            transport: Transport::Http,
         }
         .validate()
     }
@@ -82,6 +86,8 @@ impl BootstrapConfig {
     /// - `SPRING_CONFIG_BEARER_TOKEN`
     /// - `SPRING_CONFIG_INSECURE_TLS`
     /// - `SPRING_CONFIG_TIMEOUT_SECS`
+    /// - `SPRING_CONFIG_TRANSPORT`, `http` (default) or `grpc`; `grpc` needs the
+    ///   `grpc` cargo feature
     pub fn from_env() -> Result<Self> {
         let server_url = required_env(Self::SERVER_URL_ENV)?;
         let application = required_env(Self::APPLICATION_ENV)?;
@@ -100,6 +106,10 @@ impl BootstrapConfig {
         let timeout = optional_env(Self::TIMEOUT_SECONDS_ENV)
             .map(parse_timeout_seconds)
             .transpose()?;
+        let transport = optional_env(Self::TRANSPORT_ENV)
+            .map(parse_transport)
+            .transpose()?
+            .unwrap_or_default();
 
         Self {
             server_url,
@@ -111,6 +121,7 @@ impl BootstrapConfig {
             bearer_token,
             accept_invalid_tls,
             timeout,
+            transport,
         }
         .validate()
     }
@@ -152,6 +163,14 @@ impl BootstrapConfig {
         self
     }
 
+    /// Selects the transport used to reach the config server.
+    ///
+    /// For `Transport::Grpc` the server URL is the gRPC endpoint.
+    pub fn transport(mut self, transport: Transport) -> Self {
+        self.transport = transport;
+        self
+    }
+
     /// Returns the Config Server base URL.
     pub fn server_url(&self) -> &str {
         &self.server_url
@@ -174,7 +193,7 @@ impl BootstrapConfig {
 
     /// Builds a [`SpringConfigClient`] from the bootstrap settings.
     pub fn build_client(&self) -> Result<SpringConfigClient> {
-        let mut builder = SpringConfigClient::builder(&self.server_url)?;
+        let mut builder = SpringConfigClient::builder(&self.server_url)?.transport(self.transport);
 
         if self.accept_invalid_tls {
             builder = builder.danger_accept_invalid_tls(true);
@@ -295,6 +314,25 @@ fn parse_timeout_seconds(value: String) -> Result<Duration> {
         })?;
 
     Ok(Duration::from_secs(seconds))
+}
+
+fn parse_transport(value: String) -> Result<Transport> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "http" => Ok(Transport::Http),
+        #[cfg(feature = "grpc")]
+        "grpc" => Ok(Transport::Grpc),
+        #[cfg(not(feature = "grpc"))]
+        "grpc" => Err(Error::InvalidEnvironmentVariable {
+            name: BootstrapConfig::TRANSPORT_ENV,
+            reason: "the grpc transport needs the `grpc` cargo feature of scconfig-rs",
+            value,
+        }),
+        _ => Err(Error::InvalidEnvironmentVariable {
+            name: BootstrapConfig::TRANSPORT_ENV,
+            reason: "expected http or grpc",
+            value,
+        }),
+    }
 }
 
 fn parse_env_bool(value: String) -> Result<bool> {

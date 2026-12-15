@@ -14,6 +14,7 @@ It is built for Rust services that need:
 - YAML and Java properties output from the alternative format endpoints
 - arbitrary file retrieval through the plain-text resource endpoint
 - binary-safe downloads for files such as `.p12`, `.jks`, or any other non-text asset
+- an optional gRPC transport for config servers that expose the same model over gRPC
 - a clean async API with explicit request models, error types, and documentation
 
 ## What This Library Supports
@@ -50,10 +51,14 @@ From crates.io:
 
 ```toml
 [dependencies]
-scconfig-rs = "0.1.3"
+scconfig-rs = "1.0.0"
 serde = { version = "1", features = ["derive"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
+
+Cargo features:
+
+- `grpc` (off by default) adds the [gRPC transport](#grpc-transport).
 
 ## Quick Start
 
@@ -192,10 +197,64 @@ Supported bootstrap environment variables:
 - `SPRING_CONFIG_BEARER_TOKEN` optional
 - `SPRING_CONFIG_INSECURE_TLS` optional, defaults to `false`
 - `SPRING_CONFIG_TIMEOUT_SECS` optional
+- `SPRING_CONFIG_TRANSPORT` optional, `http` (default) or `grpc`; `grpc` needs the `grpc` feature
 
 When bootstrapping against development Config Server endpoints that use private or
 self-signed certificates, set `SPRING_CONFIG_INSECURE_TLS=true` to disable both
 certificate and hostname validation for bootstrap requests only.
+
+## gRPC Transport
+
+Spring Cloud Config Server itself only speaks HTTP. A config server can also offer the
+same model over gRPC, and `scconfig-rs` talks to any server that implements the
+`configserver.v1.ConfigService` contract shipped in
+[`proto/configserver/v1/config_service.proto`](./proto/configserver/v1/config_service.proto).
+
+Enable the `grpc` feature:
+
+```toml
+[dependencies]
+scconfig-rs = { version = "1.0.0", features = ["grpc"] }
+```
+
+Then pick the transport on the builder. Everything else stays the same:
+
+```rust,ignore
+use scconfig_rs::{EnvironmentRequest, SpringConfigClient, Transport};
+
+let client = SpringConfigClient::builder("http://config-server:9090")?
+    .transport(Transport::Grpc)
+    .default_label("main")
+    .build()?;
+
+let request = EnvironmentRequest::new("inventory-service", ["dev"])?;
+let config: AppConfig = client.fetch_typed(&request).await?;
+```
+
+Each client method maps to one RPC and returns the same types as over HTTP:
+
+| Client method | HTTP | gRPC |
+| --- | --- | --- |
+| `fetch_environment`, `fetch_typed` | `GET /{application}/{profile}[/{label}]` | `GetEnvironment` |
+| `fetch_environment_as_text`, `fetch_environment_document` | `GET [/{label}]/{application}-{profile}.{yml,properties}` | `GetRenderedEnvironment` |
+| `fetch_resource`, `fetch_resource_document`, `fetch_resource_typed` | `GET /{application}/{profile}/{label}/{path}` | `GetFile` |
+
+Notes:
+
+- The base URL is the gRPC endpoint without a path: `http://` for plaintext HTTP/2,
+  `https://` for TLS.
+- Basic and bearer authentication, custom headers, and the user agent are sent as gRPC
+  metadata.
+- `timeout` becomes the deadline of each call and is sent to the server; when no timeout
+  is set, gRPC calls get a 30 second deadline. `connect_timeout` works as over HTTP.
+- TLS uses the same bundled Mozilla root certificates and the same `danger_*` switches
+  as the HTTP client.
+- A failed call returns `Error::GrpcStatus` with the gRPC status and, when the server
+  sends one, a machine-readable `error_code` such as `CFG-LABEL-NOT-FOUND`. A server that
+  cannot be reached is reported with status `Unavailable`.
+- With `BootstrapConfig`, set `SPRING_CONFIG_TRANSPORT=grpc`.
+
+See [`examples/grpc.rs`](./examples/grpc.rs).
 
 ## Development TLS
 
@@ -245,6 +304,7 @@ Errors include:
 - invalid base URL or request input
 - transport failures
 - non-success HTTP responses with response body captured
+- failed gRPC calls with their status and server error code (`grpc` feature)
 - invalid JSON, YAML, TOML, or Java properties content
 - UTF-8 decoding failures for text resources
 - typed binding failures
@@ -254,6 +314,7 @@ Errors include:
 - [`examples/load_typed_config.rs`](./examples/load_typed_config.rs)
 - [`examples/fetch_resource.rs`](./examples/fetch_resource.rs)
 - [`examples/bootstrap_from_env.rs`](./examples/bootstrap_from_env.rs)
+- [`examples/grpc.rs`](./examples/grpc.rs) (`grpc` feature)
 
 ## References
 

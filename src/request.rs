@@ -27,7 +27,7 @@ pub struct EnvironmentRequest {
     application: String,
     profiles: Vec<String>,
     label: Option<String>,
-    resolve_placeholders: bool,
+    resolve_placeholders: Option<bool>,
 }
 
 impl EnvironmentRequest {
@@ -45,7 +45,7 @@ impl EnvironmentRequest {
             application,
             profiles,
             label: None,
-            resolve_placeholders: false,
+            resolve_placeholders: None,
         })
     }
 
@@ -56,9 +56,13 @@ impl EnvironmentRequest {
         self
     }
 
-    /// Controls the `resolvePlaceholders` query parameter used by YAML and properties endpoints.
+    /// Controls placeholder resolution for the YAML and properties endpoints.
+    ///
+    /// Over HTTP this sets the `resolvePlaceholders` query parameter. When it is never
+    /// called, no parameter is sent and the server default applies (Spring resolves
+    /// placeholders in these formats by default).
     pub fn resolve_placeholders(mut self, enabled: bool) -> Self {
-        self.resolve_placeholders = enabled;
+        self.resolve_placeholders = Some(enabled);
         self
     }
 
@@ -79,6 +83,11 @@ impl EnvironmentRequest {
 
     /// Returns whether placeholder resolution should be requested for alternative formats.
     pub fn resolve_placeholders_enabled(&self) -> bool {
+        self.resolve_placeholders.unwrap_or(false)
+    }
+
+    /// The explicit placeholder choice, or `None` to leave it to the server default.
+    pub(crate) fn resolve_placeholders_choice(&self) -> Option<bool> {
         self.resolve_placeholders
     }
 

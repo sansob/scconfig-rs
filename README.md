@@ -22,12 +22,12 @@ It is built for Rust services that need:
 
 - `GET /{application}/{profile}`
 - `GET /{application}/{profile}/{label}`
-- `GET /{application}/{profile}.yml`
-- `GET /{application}/{profile}.yaml`
-- `GET /{application}/{profile}.properties`
-- `GET /{application}/{profile}/{label}.yml`
-- `GET /{application}/{profile}/{label}.yaml`
-- `GET /{application}/{profile}/{label}.properties`
+- `GET /{application}-{profile}.yml`
+- `GET /{application}-{profile}.yaml`
+- `GET /{application}-{profile}.properties`
+- `GET /{label}/{application}-{profile}.yml`
+- `GET /{label}/{application}-{profile}.yaml`
+- `GET /{label}/{application}-{profile}.properties`
 - `GET /{application}/{profile}/{label}/{path}`
 - `GET /{application}/{profile}/{path}?useDefaultLabel=true`
 

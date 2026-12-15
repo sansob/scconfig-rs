@@ -382,29 +382,28 @@ impl SpringConfigClient {
                 .path_segments_mut()
                 .map_err(|_| Error::InvalidBaseUrl(error_url.clone()))?;
 
-            segments.push(&application);
-
-            match (format, effective_label.as_deref()) {
-                (None, Some(label)) => {
+            match format {
+                // /{application}/{profile}[/{label}]
+                None => {
+                    segments.push(&application);
                     segments.push(&profiles);
-                    segments.push(label);
+                    if let Some(label) = effective_label.as_deref() {
+                        segments.push(label);
+                    }
                 }
-                (None, None) => {
-                    segments.push(&profiles);
-                }
-                (Some(format), Some(label)) => {
-                    segments.push(&profiles);
-                    segments.push(&format!("{label}{}", format.suffix()));
-                }
-                (Some(format), None) => {
-                    segments.push(&format!("{profiles}{}", format.suffix()));
+                // [/{label}]/{application}-{profile}.{yml|yaml|properties}
+                Some(format) => {
+                    if let Some(label) = effective_label.as_deref() {
+                        segments.push(label);
+                    }
+                    segments.push(&format!("{application}-{profiles}{}", format.suffix()));
                 }
             }
         }
 
-        if format.is_some() && request.resolve_placeholders_enabled() {
+        if let (Some(_), Some(resolve)) = (format, request.resolve_placeholders_choice()) {
             url.query_pairs_mut()
-                .append_pair("resolvePlaceholders", "true");
+                .append_pair("resolvePlaceholders", if resolve { "true" } else { "false" });
         }
 
         Ok(url)

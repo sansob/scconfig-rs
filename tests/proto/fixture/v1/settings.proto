@@ -1,0 +1,75 @@
+// Test-only fixture for the scconfig-rs gRPC tests; it is not shipped with the crate.
+syntax = "proto3";
+
+package fixture.v1;
+
+service Settings {
+  rpc Load(LoadRequest) returns (LoadReply);
+  rpc Render(RenderRequest) returns (RenderReply);
+  rpc Read(ReadRequest) returns (ReadReply);
+}
+
+message Target {
+  string branch = 1;
+  // Comma-separated.
+  string apps = 2;
+  repeated string profiles = 3;
+}
+
+message Value {
+  oneof kind {
+    bool flag = 1;
+    sint64 whole = 2;
+    // Unsigned, big-endian.
+    bytes wide = 3;
+    double real = 4;
+    string text = 5;
+  }
+}
+
+message Layer {
+  string name = 1;
+  map<string, Value> values = 2;
+}
+
+message LoadRequest {
+  Target target = 1;
+}
+
+message LoadReply {
+  repeated Layer layers = 1;
+  string state = 2;
+  string revision = 3;
+}
+
+enum Style {
+  STYLE_UNSPECIFIED = 0;
+  STYLE_YAML = 1;
+  STYLE_PROPERTIES = 2;
+}
+
+message RenderRequest {
+  Style style = 1;
+  // Keep ${...} as written.
+  bool literal = 2;
+  Target target = 3;
+}
+
+message RenderReply {
+  string document = 1;
+}
+
+message ReadRequest {
+  string file = 1;
+  Target target = 2;
+}
+
+message ReadReply {
+  bytes data = 1;
+  string media_type = 2;
+}
+
+message Fault {
+  bool retryable = 1;
+  string slug = 2;
+}

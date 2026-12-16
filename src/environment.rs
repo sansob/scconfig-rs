@@ -13,27 +13,29 @@ use crate::{
 /// sources.
 ///
 /// Over HTTP this is Spring's JSON from `GET /{application}/{profile}[/{label}]`. Over gRPC
-/// the client builds it from the `GetEnvironment` response and fills `name`, `profiles`,
-/// and `label` from the request, the way Spring echoes them.
+/// the contract builds it from its reply, normally with `EnvironmentCall::environment`,
+/// which fills `name`, `profiles` and `label` from the request the way Spring echoes them.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Environment {
-    /// Application name as the server reports it. Over gRPC it is the application from
-    /// the request.
+    /// Application name as the server reports it. Over gRPC, when the contract builds the
+    /// result with `EnvironmentCall::environment`, it is the application from the request.
     pub name: String,
-    /// Profiles as the server reports them. Over gRPC the client fills this from the
-    /// request as one comma-joined entry, such as `["dev,aws"]`, matching Spring's JSON.
+    /// Profiles as the server reports them. With `EnvironmentCall::environment` over gRPC,
+    /// the requested profiles as one comma-joined entry, such as `["dev,aws"]`, as in
+    /// Spring's JSON.
     #[serde(default)]
     pub profiles: Vec<String>,
-    /// Label (a branch, tag or commit) as the server reports it. Over gRPC it is the
-    /// request's label or else the client's default label, and `None` when neither is set.
+    /// Label (a branch, tag or commit) as the server reports it. With
+    /// `EnvironmentCall::environment` over gRPC, the request's label or else the client's
+    /// default label, and `None` when neither is set.
     #[serde(default)]
     pub label: Option<String>,
-    /// Backend version, such as a git commit id, when the server sends one. Over gRPC an
-    /// empty version becomes `None`.
+    /// Backend version, such as a git commit id, when the server sends one. With
+    /// `EnvironmentCall::environment` over gRPC, an empty version becomes `None`.
     #[serde(default)]
     pub version: Option<String>,
-    /// Backend state, when the server sends one. Over gRPC it is always `Some`, and an
-    /// empty string when the server sets no state.
+    /// Backend state, when the server sends one. With `EnvironmentCall::environment` over
+    /// gRPC it is always `Some`, and an empty string when the server sets no state.
     #[serde(default)]
     pub state: Option<String>,
     /// Ordered property sources. Earlier entries have higher precedence.
@@ -120,10 +122,8 @@ pub struct PropertySource {
     pub name: String,
     /// Properties of this source, keyed by flat names such as `server.port` or `hosts[0]`.
     ///
-    /// Over HTTP the values are the JSON the server sent. Over gRPC typed values become
-    /// JSON numbers, booleans or strings: a `big_integer_value` stays a string unless it
-    /// fits in `u64`, a non-finite double becomes a string, and a property with no value
-    /// becomes `null`.
+    /// Over HTTP the values are the JSON the server sent. Over gRPC the contract builds
+    /// them from its reply, usually as JSON strings, numbers, booleans or `null`.
     #[serde(default)]
     pub source: BTreeMap<String, Value>,
 }

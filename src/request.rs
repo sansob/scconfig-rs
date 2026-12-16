@@ -3,8 +3,8 @@ use crate::{Error, Result};
 /// Output format for [`fetch_environment_as_text`] and [`fetch_environment_document`].
 ///
 /// Over HTTP the variant picks the file suffix in Spring's alternative-format URL, such
-/// as `/{application}-{profile}.yml`. Over gRPC `Yml` and `Yaml` both ask
-/// `GetRenderedEnvironment` for YAML.
+/// as `/{application}-{profile}.yml`. Over gRPC the contract receives it from
+/// `RenderedEnvironmentCall::format`, where `Yml` and `Yaml` both mean YAML.
 ///
 /// [`fetch_environment_as_text`]: crate::SpringConfigClient::fetch_environment_as_text
 /// [`fetch_environment_document`]: crate::SpringConfigClient::fetch_environment_document
@@ -91,8 +91,8 @@ impl EnvironmentRequest {
     ///
     /// Over HTTP this sends `resolvePlaceholders=true` or `false`. If it is never called,
     /// no parameter is sent and the server default applies (Spring resolves by default).
-    /// Over gRPC the value goes into the `GetRenderedEnvironment` request, and `true` is
-    /// sent if it is never called.
+    /// Over gRPC the contract receives the choice from
+    /// `RenderedEnvironmentCall::resolve_placeholders`, as `None` if this is never called.
     ///
     /// [`fetch_environment`]: crate::SpringConfigClient::fetch_environment
     /// [`fetch_typed`]: crate::SpringConfigClient::fetch_typed
@@ -122,15 +122,16 @@ impl EnvironmentRequest {
     /// Returns `true` only if [`resolve_placeholders(true)`](Self::resolve_placeholders)
     /// was called.
     ///
-    /// `false` also covers the case where it was never called. Then the HTTP client lets
-    /// the server decide (Spring resolves by default) and the gRPC client asks for
-    /// resolution.
+    /// `false` also covers the case where it was never called. Then the HTTP client sends
+    /// no parameter and the server decides (Spring resolves by default); over gRPC the
+    /// contract gets `None` from `RenderedEnvironmentCall::resolve_placeholders` and
+    /// decides itself.
     pub fn resolve_placeholders_enabled(&self) -> bool {
         self.resolve_placeholders.unwrap_or(false)
     }
 
     /// Returns the caller's placeholder choice, or `None` if `resolve_placeholders` was
-    /// never called. HTTP then sends no parameter; gRPC sends `true`.
+    /// never called. HTTP then sends no parameter; a gRPC contract receives the `None`.
     pub(crate) fn resolve_placeholders_choice(&self) -> Option<bool> {
         self.resolve_placeholders
     }
@@ -145,7 +146,7 @@ impl EnvironmentRequest {
 /// [`fetch_resource`], [`fetch_resource_document`] and [`fetch_resource_typed`] take it.
 /// Over HTTP the file comes from `GET /{application}/{profile}/{label}/{path}`, or from
 /// `GET /{application}/{profile}/{path}?useDefaultLabel=true` when there is no label; over
-/// gRPC from the `GetFile` call.
+/// gRPC from the contract's `fetch_file`.
 ///
 /// [`fetch_resource`]: crate::SpringConfigClient::fetch_resource
 /// [`fetch_resource_document`]: crate::SpringConfigClient::fetch_resource_document

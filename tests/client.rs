@@ -143,7 +143,7 @@ async fn uses_default_label_query_parameter_for_plain_text_when_label_is_missing
     let server = MockServer::start().await;
 
     Mock::given(method("GET"))
-        .and(path("/inventory-service/dev/nginx.conf"))
+        .and(path("/inventory-service/dev/server.conf"))
         .and(query_param("useDefaultLabel", "true"))
         .and(header("accept", "application/octet-stream"))
         .respond_with(
@@ -158,7 +158,7 @@ async fn uses_default_label_query_parameter_for_plain_text_when_label_is_missing
         .unwrap()
         .build()
         .unwrap();
-    let request = ResourceRequest::new("inventory-service", ["dev"], "nginx.conf").unwrap();
+    let request = ResourceRequest::new("inventory-service", ["dev"], "server.conf").unwrap();
 
     let resource = client.fetch_resource(&request).await.unwrap();
     assert_eq!(resource.text().unwrap(), "server_name example.com;");
@@ -288,4 +288,25 @@ async fn fetches_alternative_formats_from_spring_paths() {
         .await
         .unwrap();
     assert_eq!(yaml, "a: 1\n");
+}
+
+#[tokio::test]
+async fn refuses_a_resource_path_with_no_file_segment() {
+    // Nothing listens here: the request must fail before it is sent.
+    let client = SpringConfigClient::builder("http://127.0.0.1:9")
+        .unwrap()
+        .default_label("main")
+        .build()
+        .unwrap();
+
+    for path in ["./..", " / ", "../."] {
+        let request = ResourceRequest::new("inventory-service", ["dev"], path).unwrap();
+        assert!(
+            matches!(
+                client.fetch_resource(&request).await.unwrap_err(),
+                scconfig_rs::Error::EmptyResourcePath
+            ),
+            "{path:?}"
+        );
+    }
 }

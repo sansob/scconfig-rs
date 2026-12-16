@@ -12,7 +12,8 @@ mod document;
 mod environment;
 mod error;
 #[cfg(feature = "grpc")]
-mod grpc;
+#[cfg_attr(docsrs, doc(cfg(feature = "grpc")))]
+pub mod grpc;
 mod properties;
 mod request;
 
